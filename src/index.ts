@@ -1,5 +1,9 @@
 import { startDiscordBot } from "./discord/client";
+import { startPendingExpiration } from "./pending/expiration";
+import { PendingActionWorkflow } from "./pending/workflow";
 import type { HandleMessage } from "./query/message-handler";
+import { DatabaseClient, defaultDatabasePath } from "./storage/database-client";
+import { PendingActionRepository } from "./storage/pending-action-repository";
 
 async function main(): Promise<void> {
   const token = process.env.DISCORD_BOT_TOKEN?.trim();
@@ -17,22 +21,47 @@ async function main(): Promise<void> {
     return;
   }
 
+  let database: DatabaseClient;
+  try {
+    database = new DatabaseClient(process.env.SQLITE_DATABASE_PATH?.trim() || defaultDatabasePath);
+  } catch {
+    console.error("Cannot initialize Pending Action storage. Check SQLITE_DATABASE_PATH and file permissions.");
+    process.exitCode = 1;
+    return;
+  }
+  const pending = new PendingActionRepository(database);
+  const pendingWorkflow = new PendingActionWorkflow(pending);
   let handleMessage: HandleMessage | undefined;
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (apiKey && apiKey !== "your_gemini_api_key") {
     try {
       const { setupQueryHandler } = await import("./query/setup.js");
-      handleMessage = await setupQueryHandler(apiKey);
+      handleMessage = await setupQueryHandler(apiKey, process.env, pending);
     } catch {
+      database.close();
       console.error("Cannot initialize Calendar query. Check the Gemini model settings and APP_TIMEZONE.");
       process.exitCode = 1;
       return;
     }
   }
 
+  let stopExpiration: (() => void) | undefined;
   try {
-    await startDiscordBot(token, allowedUserId, handleMessage);
+    const disconnect = await startDiscordBot(token, allowedUserId, handleMessage, (notify) => {
+      stopExpiration = startPendingExpiration(pendingWorkflow, notify);
+    });
+    const shutdown = () => {
+      process.removeListener("SIGINT", shutdown);
+      process.removeListener("SIGTERM", shutdown);
+      stopExpiration?.();
+      database.close();
+      void disconnect().catch(() => console.error("Discord disconnect failed."));
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
   } catch {
+    stopExpiration?.();
+    database.close();
     console.error("Discord login failed. Check the bot token, Message Content Intent, and connection.");
     process.exitCode = 1;
   }
