@@ -1,15 +1,44 @@
 import type { calendar_v3 } from "googleapis";
-import { CalendarError } from "./errors";
+import { CalendarError, CalendarWriteError } from "./errors";
 import type { GoogleCalendarClient } from "./google-calendar-client";
-import type { CalendarEvent, TimeRange } from "./types";
+import { eventSource, type CalendarEvent, type CreateEventInput, type TimeRange } from "./types";
 import { durationMilliseconds, mergeBusy, parseTimestamp, subtractBusy, validateTimeRange } from "./time";
 export { validateTimeRange } from "./time";
 
 export class CalendarService {
   constructor(
-    private readonly client: Pick<GoogleCalendarClient, "listEventsPage"> & Partial<Pick<GoogleCalendarClient, "listBusy">>,
-    private readonly calendarId: string,
+    private readonly client: Pick<GoogleCalendarClient, "listEventsPage"> &
+      Partial<Pick<GoogleCalendarClient, "listBusy" | "insertEvent" | "getEvent">>,
+    readonly calendarId: string,
   ) {}
+
+  async createEvent(input: CreateEventInput): Promise<CalendarEvent> {
+    validateEventId(input.eventId);
+    if (!input.title.trim() || !input.channelId.trim()) {
+      throw new CalendarError("RANGE", "Event title and source channel are required.");
+    }
+    validateTimeRange({ start: input.startTime, end: input.endTime });
+    if (!this.client.insertEvent) throw new CalendarWriteError("WRITE_REJECTED");
+    const inserted = await this.client.insertEvent(this.calendarId, {
+      id: input.eventId, summary: input.title,
+      start: { dateTime: input.startTime }, end: { dateTime: input.endTime },
+      extendedProperties: { private: { ...eventSource, channelId: input.channelId } },
+    });
+    try {
+      const event = toCalendarEvent(this.calendarId, inserted);
+      if (event) return event;
+    } catch {
+      // Google accepted the request, so an invalid response needs verification.
+    }
+    throw new CalendarWriteError("WRITE_UNKNOWN");
+  }
+
+  async getEvent(eventId: string): Promise<CalendarEvent | null> {
+    if (!eventId.trim()) throw new CalendarError("RANGE", "Google Calendar event ID is required.");
+    if (!this.client.getEvent) throw new CalendarError("API", "Google Calendar event lookup is unavailable.");
+    const response = await this.client.getEvent(this.calendarId, eventId);
+    return response ? toCalendarEvent(this.calendarId, response) ?? null : null;
+  }
 
   async checkConflict(range: TimeRange): Promise<TimeRange[]> {
     return this.busyWithin(range);
@@ -62,6 +91,12 @@ export class CalendarService {
     } while (pageToken);
 
     return events.sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime));
+  }
+}
+
+function validateEventId(eventId: string): void {
+  if (!/^[0-9a-v]{5,1024}$/.test(eventId)) {
+    throw new CalendarError("RANGE", "Invalid Google Calendar event ID.");
   }
 }
 

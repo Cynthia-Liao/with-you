@@ -75,13 +75,22 @@ export class PendingActionWorkflow {
     return this.requireWaiting(reference, this.clock());
   }
 
-  beginExecution(reference: ActionReference): PendingAction {
+  beginExecution(reference: ActionReference, executionResult: JsonObject | null = null): PendingAction {
     const now = this.clock();
     const action = this.requireWaiting(reference, now);
     if (action.status !== "AWAITING_CONFIRMATION") {
       throw new PendingActionError("INVALID_STATE");
     }
-    return this.updateStored(action, { ...action, status: "EXECUTING", expiresAt: null }, now);
+    return this.updateStored(action, { ...action, status: "EXECUTING", expiresAt: null, executionResult }, now);
+  }
+
+  recordExecution(reference: ActionReference, executionResult: JsonObject): PendingAction {
+    const now = this.clock();
+    const action = this.requireReference(reference);
+    if (action.status !== "EXECUTING") {
+      throw new PendingActionError("INVALID_STATE");
+    }
+    return this.updateStored(action, { ...action, executionResult }, now);
   }
 
   finishExecution(reference: ActionReference, status: ExecutionOutcome, executionResult: JsonObject | null = null): PendingAction {

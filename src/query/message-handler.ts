@@ -2,11 +2,22 @@ import type { LlmParser } from "../llm/parser";
 import type { ResponseGenerator } from "../llm/response-generator";
 import type { PendingActionRepository } from "../storage/pending-action-repository";
 import { buildParserInput } from "./conversation-manager";
-import type { MessageInput, ParserOutput, ResponseContext } from "./types";
+import type { ButtonCommand, ConfirmationControls, MessageInput, ParserInput, ParserOutput, ResponseContext } from "./types";
 import type { WorkflowManager } from "./workflow-manager";
 import type { PendingAction } from "../pending/types";
 
-export type HandleMessage = (message: MessageInput, notify: (content: string) => Promise<void>) => Promise<void>;
+type Notify = (content: string, controls?: ConfirmationControls) => Promise<void>;
+export type HandleMessage = (message: MessageInput, notify: Notify) => Promise<void>;
+export type HandleInteraction = (command: ButtonCommand, notify: Notify) => Promise<void>;
+
+async function reply(context: ResponseContext, generator: Pick<ResponseGenerator, "generate">, notify: Notify): Promise<void> {
+  const content = await generator.generate(context);
+  if (context.type === "draft_ready") {
+    await notify(content, { actionId: context.actionId, version: context.version });
+  } else {
+    await notify(content);
+  }
+}
 
 export function createMessageHandler(
   timezone: string,
@@ -18,15 +29,30 @@ export function createMessageHandler(
   return async (message, notify) => {
     let parsed: ParserOutput | undefined;
     let active: PendingAction | undefined;
+    let input: ParserInput;
     try {
       active = pending?.findActive(message.userId);
-      parsed = await parser.parse(buildParserInput(message, timezone, { findActive: () => active }));
+      input = buildParserInput(message, timezone, { findActive: () => active });
+    } catch {
+      await reply({ type: "error", source: "draft" }, generator, notify);
+      return;
+    }
+    try {
+      parsed = await parser.parse(input);
     } catch {
       // Invalid or failed parsing never reaches the workflow.
     }
     const context: ResponseContext = parsed
       ? await workflow.handleParsed(parsed, timezone, { message, active })
       : { type: "error", source: "parser" };
-    await notify(await generator.generate(context));
+    await reply(context, generator, notify);
   };
+}
+
+export function createInteractionHandler(
+  timezone: string,
+  workflow: Pick<WorkflowManager, "handleButton">,
+  generator: Pick<ResponseGenerator, "generate">,
+): HandleInteraction {
+  return async (command, notify) => reply(await workflow.handleButton(command, timezone), generator, notify);
 }

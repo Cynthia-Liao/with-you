@@ -1,4 +1,6 @@
 import { ChannelType, type Client, type TextChannel } from "discord.js";
+import type { ConfirmationControls } from "../query/types";
+import { confirmationButtons } from "./confirmation-buttons";
 
 export type ChannelNotifier = (channelId: string, content: string) => Promise<void>;
 
@@ -12,7 +14,13 @@ export function createChannelNotifier(client: Pick<Client, "channels">): Channel
   };
 }
 
-export async function sendToChannel(channel: TextChannel, content: string): Promise<void> {
+export async function sendToChannel(channel: TextChannel, content: string, controls?: ConfirmationControls): Promise<void> {
+  for (const part of buildNotification(content, controls)) {
+    await channel.send(part);
+  }
+}
+
+export function* buildNotification(content: string, controls?: ConfirmationControls) {
   const maxLength = 2_000;
   while (content.length > maxLength) {
     const newline = content.lastIndexOf("\n", maxLength - 1);
@@ -21,8 +29,8 @@ export async function sendToChannel(channel: TextChannel, content: string): Prom
     if (last >= 0xd800 && last <= 0xdbff) {
       end--;
     }
-    await channel.send({ content: content.slice(0, end), allowedMentions: { parse: [] } });
+    yield { content: content.slice(0, end), allowedMentions: { parse: [] } };
     content = content.slice(end);
   }
-  await channel.send({ content, allowedMentions: { parse: [] } });
+  yield { content, allowedMentions: { parse: [] }, ...(controls && { components: [confirmationButtons(controls)] }) };
 }

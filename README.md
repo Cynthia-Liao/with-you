@@ -46,7 +46,7 @@ npm test
 
 ### Google Cloud 與本機設定
 
-1. 在 Google Cloud 選擇專案並啟用 **Google Calendar API**。在 **Google Auth Platform** 設定 OAuth 同意畫面，並在 **Data Access** 加入 `https://www.googleapis.com/auth/calendar.readonly`。若 Audience 為 **External** 且發布狀態為 **Testing**，把要授權的 Google 帳號加入 **Test users**。[Google Calendar Node.js 快速入門](https://developers.google.com/workspace/calendar/api/quickstart/nodejs)
+1. 在 Google Cloud 選擇專案並啟用 **Google Calendar API**。在 **Google Auth Platform** 設定 OAuth 同意畫面，並依 T06 節在 **Data Access** 加入事件與忙碌查詢權限。若 Audience 為 **External** 且發布狀態為 **Testing**，把要授權的 Google 帳號加入 **Test users**。[Google Calendar Node.js 快速入門](https://developers.google.com/workspace/calendar/api/quickstart/nodejs)
 2. 建立 **Desktop app** 類型的 OAuth Client ID，下載 JSON 並存到 `.secrets/google-calendar/credentials.json`。若使用其他路徑，請將憑證與 Token 放在專案之外或 Git 已忽略的目錄。[Google 桌面應用程式 OAuth 指南](https://developers.google.com/identity/protocols/oauth2/native-app)
 3. 參考 `.env.example`，在本機 `.env` 加入下列設定。已有 `.env` 時，直接加入 Google 的設定即可。
 
@@ -66,7 +66,7 @@ npm run build
 npm run calendar:authorize
 ```
 
-用可連到 CLI 所在主機的瀏覽器開啟終端顯示的 `http://127.0.0.1:<port>`。在 Google 選擇指定帳號並同意唯讀權限。授權流程使用短暫的 loopback callback、PKCE 與 state 驗證。終端顯示 `Google Calendar authorization saved.` 即完成。Google SDK 會在 Access Token 到期時使用已儲存的 Refresh Token 更新，程式會保留可用的 Refresh Token 並寫回更新後的資料。若 Refresh Token 失效，重新執行授權指令。Google 對 External / Testing 的 Calendar 授權所發出的 Refresh Token 會在 7 天後過期。[Google OAuth Token 到期說明](https://developers.google.com/identity/protocols/oauth2#expiration)
+用可連到 CLI 所在主機的瀏覽器開啟終端顯示的 `http://127.0.0.1:<port>`。在 Google 選擇指定帳號並依 T06 節同意事件與忙碌查詢權限。授權流程使用短暫的 loopback callback、PKCE 與 state 驗證。終端顯示 `Google Calendar authorization saved.` 即完成。Google SDK 會在 Access Token 到期時使用已儲存的 Refresh Token 更新，程式會保留可用的 Refresh Token 並寫回更新後的資料。若 Refresh Token 失效，重新執行授權指令。Google 對 External / Testing 的 Calendar 授權所發出的 Refresh Token 會在 7 天後過期。[Google OAuth Token 到期說明](https://developers.google.com/identity/protocols/oauth2#expiration)
 
 ```sh
 npm run calendar:list -- 2026-12-14T00:00:00+08:00 2026-12-15T00:00:00+08:00
@@ -123,7 +123,7 @@ npm test
 
 ## T05 新增行程草稿與空檔搜尋
 
-沿用 T01–T04 的 Discord、Gemini、Google Calendar 與 SQLite 設定。Google 授權維持 `calendar.readonly`，查詢忙碌時間使用 FreeBusy。它會納入指定日曆中標示為忙碌的手動行程與全天事件。[Google Calendar FreeBusy 文件](https://developers.google.com/workspace/calendar/api/v3/reference/freebusy/query)
+沿用 T01–T04 的 Discord、Gemini、Google Calendar 與 SQLite 設定。忙碌時間查詢使用 FreeBusy，會納入指定日曆中標示為忙碌的手動行程與全天事件。[Google Calendar FreeBusy 文件](https://developers.google.com/workspace/calendar/api/v3/reference/freebusy/query)
 
 ### 真實服務驗收
 
@@ -131,7 +131,7 @@ npm test
 2. 用授權帳號發送「幫我安排明天下午兩小時讀 paper」。確認候選符合 Calendar 的忙碌時間。可在候選內說「三點半開始」，或回覆「第 1 個，版本 N」，用清單上的版本代入 `N`。
 3. 輸入「取消」清除目前的進行中操作，再用測試日的完整日期發送明確時段，例如「幫我安排 2026-12-15 15:00 到 17:00 讀 paper」。收到摘要後說「改成四點開始」，應詢問維持原時長或原結束時間。此時插入一般行事曆查詢，再回答原問題，確認草稿仍在且摘要更新。
 4. 取消草稿並重做第 2 步。收到候選清單後，手動建立一筆與欲選時段重疊的忙碌行程，再透過 Discord 選擇該時段。確認 Bot 重查完整期間並更新候選。另試選擇不能容納完整時長的開始時間，以及查詢忙碌全天事件所覆蓋的日期。
-5. 選一段合法空檔取得新版摘要，再輸入「確認」。Bot 會回報草稿仍為待確認。重新查詢測試日曆，確認相對於手動設定的測試資料只有草稿變動。最後用「取消」結束草稿，或等五分鐘測試逾時。
+5. 選一段合法空檔取得新版摘要，在待確認時查詢測試日曆，核對測試資料。要繼續執行真正的新增，請使用下一節的測試日曆流程。也可以用「取消」結束草稿，或等五分鐘測試逾時。
 
 ### 暫行時間與版本政策
 
@@ -139,3 +139,45 @@ npm test
 - 顯示每段足以容納活動的連續空檔。選擇序號及版本會從該空檔起點開始。直接提供開始時間時，程式會驗證整段活動能放入目前候選，再查一次 FreeBusy。
 - 更新草稿時，以當輪讀到的版本比對持久化資料。影響排程的補充會清除舊候選，重新檢查後顯示新版摘要。獨立新增或刪除請求可以等現有草稿處理或取消後再提出。
 - `npm run test:create-draft` 使用固定時間、臨時 SQLite 和模擬 Gemini／Calendar，`npm test` 也會執行此測試。
+
+## T06 確認與寫入 Calendar
+
+### 首次授權及重新授權
+
+在 Google Auth Platform 的 **Data Access** 加入兩個 scope，並確認指定 Google 帳號可在 `GOOGLE_CALENDAR_ID` 指定的日曆建立事件。新版 CLI 請求下列權限。[Google Calendar OAuth scopes](https://developers.google.com/workspace/calendar/api/auth)
+
+- `https://www.googleapis.com/auth/calendar.events` 供查詢、取得與新增事件。
+- `https://www.googleapis.com/auth/calendar.events.freebusy` 供指定日曆的忙碌時間查詢。
+
+```sh
+npm ci
+npm run build
+npm run calendar:authorize
+```
+
+首次或從 T01–T05 升級時都使用同一條授權指令。在瀏覽器選擇帳號並同意兩項權限，CLI 會更新 `GOOGLE_CALENDAR_TOKEN_PATH` 指定的檔案。授權成功後重新啟動 Bot。舊版 `calendar.readonly` Token 可繼續唯讀查詢，確認寫入時會顯示重新授權提示。若先前已因權限不足而標記失敗，完成授權後請重新提出新增需求。以既有測試帳號或日曆驗收時，請核對 `GOOGLE_CALENDAR_ID`。
+
+### 真實端到端驗收會建立 Calendar 事件
+
+在專用測試日曆及私人 Discord 頻道執行。保留同一帳號、日曆及 SQLite 檔案以便查證。先完成上述授權，設定 Gemini 和 Discord，再執行 `npm start`。
+
+1. 指定測試日曆的一段空檔，使用容易辨識的名稱，例如 `[T06 TEST 2026-12-15 A] 讀 paper`。先用網頁或 `npm run calendar:list -- <start> <end>` 核對時段，再在 Discord 建立草稿。確認摘要有可讀的日期時間與兩個按鈕。
+2. 點「確認新增」後核對日曆有且只有一筆事件，再點同一按鈕驗證重複操作。使用另一段時間與不同名稱（例如尾碼 `B`）建立草稿，輸入「就這個吧」或「幫我記到行事曆」，再次核對。自然語言確認需單獨明確表達，可附上摘要版本，草稿修改應在另一輪提出。
+3. 用尾碼 `C` 建立草稿再點「取消操作」，確認日曆沒有該測試事件。另可在草稿摘要出現後手動加入一筆重疊的忙碌事件，再按原按鈕，核對 Bot 顯示衝突及候選，直到在新版摘要確認才會有寫入。
+4. 驗收後在 Google Calendar 網頁手動刪除以 `[T06 TEST ...]` 開頭的測試事件與手動建立的衝突事件。
+
+### 確認、恢復及本地測試
+
+確認按鈕含操作 ID、版本與動作。自然語言確認使用解析前讀到的草稿版本。兩種入口共用最終衝突檢查與 SQLite 版本比對。取得執行權時保存由操作 UUID 產生的 Google Event ID，再記錄請求即將送出，最後才呼叫 Google。完成後進入 `COMPLETED` 並保存實際 ID。
+
+結果不明時，Bot 用原 ID 查證日曆、名稱、起訖時間及來源標記。重啟時會查證 `EXECUTING` 操作。已確認從未發出請求的操作會標記為失敗。已發出請求但查不到事件、查詢失敗或內容不符時，操作會繼續保留為待查證，不以新的 ID 補送。可在排除權限或設定問題後重啟以再次查證。
+
+最後一次 FreeBusy 查詢與 Google 寫入是分開的 API 呼叫。兩次呼叫之間若有其他程式或使用者修改日曆，仍可能造成重疊。
+
+```sh
+npm run test:confirmation
+npm run typecheck
+npm test
+```
+
+本地測試使用模擬 Discord、Gemini 和 Google Calendar，以及獨立 SQLite。以上實機驗收需要另行執行。

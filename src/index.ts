@@ -1,7 +1,6 @@
 import { startDiscordBot } from "./discord/client";
 import { startPendingExpiration } from "./pending/expiration";
 import { PendingActionWorkflow } from "./pending/workflow";
-import type { HandleMessage } from "./query/message-handler";
 import { DatabaseClient, defaultDatabasePath } from "./storage/database-client";
 import { PendingActionRepository } from "./storage/pending-action-repository";
 
@@ -31,25 +30,25 @@ async function main(): Promise<void> {
   }
   const pending = new PendingActionRepository(database);
   const pendingWorkflow = new PendingActionWorkflow(pending);
-  let handleMessage: HandleMessage | undefined;
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (apiKey && apiKey !== "your_gemini_api_key") {
-    try {
-      const { setupQueryHandler } = await import("./query/setup.js");
-      handleMessage = await setupQueryHandler(apiKey, process.env, pending, pendingWorkflow);
-    } catch {
-      database.close();
-      console.error("Cannot initialize Calendar query. Check the Gemini model settings and APP_TIMEZONE.");
-      process.exitCode = 1;
-      return;
-    }
+  const configuredKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = configuredKey === "your_gemini_api_key" ? undefined : configuredKey || undefined;
+  let handlers;
+  try {
+    const { setupCalendarHandlers } = await import("./query/setup.js");
+    handlers = await setupCalendarHandlers(apiKey, process.env, { repository: pending, workflow: pendingWorkflow, allowedUserId });
+  } catch {
+    database.close();
+    console.error("Cannot initialize Calendar workflow. Check the Gemini model settings and APP_TIMEZONE.");
+    process.exitCode = 1;
+    return;
   }
 
   let stopExpiration: (() => void) | undefined;
   try {
-    const disconnect = await startDiscordBot(token, allowedUserId, handleMessage, (notify) => {
+    const disconnect = await startDiscordBot(token, allowedUserId, handlers.handleMessage, (notify) => {
       stopExpiration = startPendingExpiration(pendingWorkflow, notify);
-    });
+      void handlers.recover().catch(() => console.error("Calendar write recovery failed."));
+    }, handlers.handleInteraction);
     const shutdown = () => {
       process.removeListener("SIGINT", shutdown);
       process.removeListener("SIGTERM", shutdown);

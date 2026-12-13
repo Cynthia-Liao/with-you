@@ -1,15 +1,53 @@
 import { google, type calendar_v3 } from "googleapis";
 import type { CalendarConfig } from "./config";
-import { CalendarError } from "./errors";
-import { loadCalendarAuth } from "./oauth";
+import { CalendarError, CalendarWriteError } from "./errors";
+import { allowsEventWrites, loadCalendarAuth } from "./oauth";
 import type { TimeRange } from "./types";
 import { validateTimeRange } from "./time";
 
 export class GoogleCalendarClient {
   constructor(
-    private readonly events: Pick<calendar_v3.Resource$Events, "list">,
+    private readonly events: Pick<calendar_v3.Resource$Events, "list"> &
+      Partial<Pick<calendar_v3.Resource$Events, "insert" | "get">>,
     private readonly freebusy?: Pick<calendar_v3.Resource$Freebusy, "query">,
+    private readonly writeAuthorized = true,
   ) {}
+
+  async insertEvent(calendarId: string, requestBody: calendar_v3.Schema$Event): Promise<calendar_v3.Schema$Event> {
+    if (!this.writeAuthorized) throw new CalendarWriteError("AUTH_REJECTED");
+    if (!this.events.insert) throw new CalendarWriteError("WRITE_REJECTED");
+    try {
+      const { data } = await this.events.insert({ calendarId, requestBody }, { retry: false });
+      return data;
+    } catch (error) {
+      const status = statusOf(error);
+      const failure = error as { response?: { data?: { error?: string | { errors?: { reason?: string }[] } } } };
+      const code = failure?.response?.data?.error;
+      if (status === 403 && typeof code === "object" && code?.errors?.some(({ reason }) =>
+        ["rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded", "calendarUsageLimitsExceeded"].includes(reason ?? ""))) {
+        throw new CalendarWriteError("WRITE_REJECTED");
+      }
+      if (status === 401 || status === 403 || code === "invalid_grant" || code === "invalid_client") {
+        throw new CalendarWriteError("AUTH_REJECTED");
+      }
+      if ([400, 404, 405, 410, 412, 422, 429].some((rejection) => rejection === status)) {
+        throw new CalendarWriteError("WRITE_REJECTED");
+      }
+      // A duplicate ID, a transport interruption, or a server error needs a GET by the same ID.
+      throw new CalendarWriteError("WRITE_UNKNOWN");
+    }
+  }
+
+  async getEvent(calendarId: string, eventId: string): Promise<calendar_v3.Schema$Event | null> {
+    if (!this.events.get) throw new CalendarError("API", "Google Calendar event lookup is unavailable.");
+    try {
+      const { data } = await this.events.get({ calendarId, eventId, timeZone: "UTC" });
+      return data;
+    } catch (error) {
+      if (statusOf(error) === 404 || statusOf(error) === 410) return null;
+      throw calendarRequestError(error);
+    }
+  }
 
   async listBusy(calendarId: string, range: TimeRange): Promise<TimeRange[]> {
     if (!this.freebusy) {
@@ -60,13 +98,17 @@ export class GoogleCalendarClient {
   }
 }
 
+function statusOf(error: unknown): number | undefined {
+  return (error as { response?: { status?: number } })?.response?.status;
+}
+
 function calendarRequestError(error: unknown): CalendarError {
   if (error instanceof CalendarError) {
     return error;
   }
   // SDK errors can contain headers and token responses. Inspect only status and error code.
   const failure = error as { response?: { status?: number; data?: { error?: string } } };
-  const status = failure?.response?.status;
+  const status = statusOf(error);
   const code = failure?.response?.data?.error;
   if (status === 401 || code === "invalid_grant" || code === "invalid_client" ||
       code === "unauthorized_client" || code === "invalid_token") {
@@ -81,5 +123,5 @@ function calendarRequestError(error: unknown): CalendarError {
 export async function createGoogleCalendarClient(config: CalendarConfig): Promise<GoogleCalendarClient> {
   const auth = await loadCalendarAuth(config);
   const api = google.calendar({ version: "v3", auth, timeout: 15_000 });
-  return new GoogleCalendarClient(api.events, api.freebusy);
+  return new GoogleCalendarClient(api.events, api.freebusy, allowsEventWrites(auth.credentials.scope));
 }

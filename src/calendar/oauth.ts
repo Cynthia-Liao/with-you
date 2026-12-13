@@ -7,7 +7,16 @@ import { Auth, google } from "googleapis";
 import type { CalendarConfig } from "./config";
 import { CalendarError } from "./errors";
 
-const readonlyScope = "https://www.googleapis.com/auth/calendar.readonly";
+const eventScope = "https://www.googleapis.com/auth/calendar.events";
+const busyScope = "https://www.googleapis.com/auth/calendar.events.freebusy";
+const requestedScopes = [eventScope, busyScope];
+const writeScopes = new Set([eventScope, "https://www.googleapis.com/auth/calendar",
+  "https://www.googleapis.com/auth/calendar.events.owned"]);
+
+export function allowsEventWrites(scope: string | undefined): boolean {
+  // Older credential files may omit scope. Google remains the authority in that case.
+  return scope == null || scope.split(/\s+/).some((item) => writeScopes.has(item));
+}
 type OAuthClient = InstanceType<typeof google.auth.OAuth2>;
 type Tokens = OAuthClient["credentials"];
 
@@ -76,6 +85,10 @@ export async function authorizeCalendar(config: CalendarConfig): Promise<void> {
   if (!tokens.refresh_token) {
     throw new CalendarError("AUTH", "Google did not issue a refresh token. Check consent settings and run calendar:authorize again.");
   }
+  const granted = tokens.scope?.split(/\s+/);
+  if (granted && !requestedScopes.every((scope) => granted.includes(scope))) {
+    throw new CalendarError("AUTH", "Google did not grant both Calendar event and availability access. Run calendar:authorize again.");
+  }
   saveTokens(config.tokenPath, tokens);
 }
 
@@ -101,7 +114,7 @@ async function receiveAuthorizationCode(auth: OAuthClient) {
         const redirectUri = `${origin}/oauth2/callback`;
         const consentUrl = auth.generateAuthUrl({
           redirect_uri: redirectUri,
-          scope: readonlyScope,
+          scope: requestedScopes,
           access_type: "offline",
           prompt: "consent",
           state,
@@ -134,7 +147,7 @@ async function receiveAuthorizationCode(auth: OAuthClient) {
           response.writeHead(200).end("Authorization response received. Check the terminal.");
           resolve({ code, verifier: challenge.codeVerifier, redirectUri });
         });
-        console.log(`Open ${origin} in your browser to authorize Google Calendar read access.`);
+        console.log(`Open ${origin} in your browser to authorize Google Calendar event and availability access.`);
       });
       timeout = setTimeout(() => reject(failure()), 5 * 60_000);
     });

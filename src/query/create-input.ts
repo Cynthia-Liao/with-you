@@ -1,3 +1,4 @@
+import { parseDuration } from "../calendar/scheduling-policy";
 import type { CreateTimeHints } from "../pending/types";
 
 export const createIntents = [
@@ -45,7 +46,10 @@ export function validateDraftFields(value: unknown, message: string): DraftField
       throw new Error("Invalid Calendar draft field.");
     }
     if (stringFields.some((name) => name === key) || key === "dayPeriod") {
-      if (!message.includes(field) || (key === "dayPeriod" && !enumFields.dayPeriod.includes(field))) {
+      const literal = message.includes(field);
+      const groundedTitle = key === "title" && !literal && titleWithoutDuration(field, message,
+        "durationText" in value ? value.durationText : undefined);
+      if ((!literal && !groundedTitle) || (key === "dayPeriod" && !enumFields.dayPeriod.includes(field))) {
         throw new Error("Calendar draft field lacks original text.");
       }
     } else if (!Object.hasOwn(enumFields, key) ||
@@ -62,4 +66,25 @@ export function validateDraftFields(value: unknown, message: string): DraftField
     throw new Error("Calendar draft directive lacks original text.");
   }
   return fields;
+}
+
+function titleWithoutDuration(title: string, message: string, duration: unknown): boolean {
+  if (typeof duration !== "string" || parseDuration(duration) === undefined) return false;
+  const index = message.indexOf(duration);
+  if (index === -1) return false;
+
+  const before = message.slice(0, index);
+  const after = message.slice(index + duration.length).replace(/^\s*的/, "");
+  const normalizeSpace = (text: string) => text.replace(/\s+/g, " ").trim();
+  const expected = normalizeSpace(title);
+  // Gemini may add a separator where removing the verified duration joins the original text.
+  return [before + after, `${before} ${after}`].some((activity) => normalizeSpace(activity).includes(expected));
+}
+
+export function explicitConfirmation(text: string): { version?: number } | undefined {
+  const normalized = text.normalize("NFKC").trim();
+  const match = /^(?:(?:好(?:的)?|可以|對)[,、\s]+)?(?:我?確認(?:新增|這個(?:草稿|行程)?)?|就這(?:個|樣)(?:吧|了)?|(?:請|幫我|麻煩幫我)(?:把這個(?:行程|草稿))?(?:記到|加入|加到|放進)(?:\s*Google\s*)?行事曆)(?:[,、\s]*版本\s*(\d+))?[。!]*$/i.exec(normalized);
+  if (!match) return undefined;
+  const version = match[1] === undefined ? undefined : Number(match[1]);
+  return version !== undefined && (!Number.isSafeInteger(version) || version < 1) ? undefined : { version };
 }
