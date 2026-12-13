@@ -25,6 +25,7 @@ for (const { name, reply, authorId, bot, content, channelType } of cases) {
       channel: { type: channelType ?? ChannelType.GuildText, send },
     });
 
-    assert.deepEqual(send.mock.calls.map((call) => call.arguments), reply ? [["Discord smoke test OK"]] : []);
+    const sent = send.mock.calls.map((call) => call.arguments);
+    assert.deepEqual(sent, reply ? [[{ content: "Discord smoke test OK", allowedMentions: { parse: [] } }]] : []);
   });
 }

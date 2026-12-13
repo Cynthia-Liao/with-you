@@ -1,4 +1,5 @@
 import { startDiscordBot } from "./discord/client";
+import type { HandleMessage } from "./query/message-handler";
 
 async function main(): Promise<void> {
   const token = process.env.DISCORD_BOT_TOKEN?.trim();
@@ -16,8 +17,21 @@ async function main(): Promise<void> {
     return;
   }
 
+  let handleMessage: HandleMessage | undefined;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (apiKey && apiKey !== "your_gemini_api_key") {
+    try {
+      const { setupQueryHandler } = await import("./query/setup.js");
+      handleMessage = await setupQueryHandler(apiKey);
+    } catch {
+      console.error("Cannot initialize Calendar query. Check the Gemini model settings and APP_TIMEZONE.");
+      process.exitCode = 1;
+      return;
+    }
+  }
+
   try {
-    await startDiscordBot(token, allowedUserId);
+    await startDiscordBot(token, allowedUserId, handleMessage);
   } catch {
     console.error("Discord login failed. Check the bot token, Message Content Intent, and connection.");
     process.exitCode = 1;

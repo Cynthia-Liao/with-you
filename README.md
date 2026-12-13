@@ -75,3 +75,30 @@ npm run calendar:list -- 2026-12-14T00:00:00+08:00 2026-12-15T00:00:00+08:00
 使用帶有 `Z` 或 UTC offset 的完整時間戳，可附最多三位小數秒。請將例子的日期換成測試日曆中有定時行程的區間，再查一次預期沒有定時行程的區間。成功結果輸出 JSON，沒有符合事件時輸出 `[]`。結果包含與區間重疊、具有明確起訖時間的行程，按開始時間排序，時間輸出統一為 UTC。重複事件由 Google 展開為區間內的實例。回傳的 `calendarId` 使用設定值，無標題事件的 `title` 為空字串。API、授權或區間錯誤會顯示錯誤類別並以非零狀態結束。[Google Calendar 查詢參數](https://developers.google.com/workspace/calendar/api/v3/reference/events/list)
 
 上述 CLI 可獨立執行。使用 `npm run typecheck`、`npm run build` 和 `npm test` 驗證本地實作。測試以模擬 API 回應驗證分頁、排序、資料轉換、空結果、無效區間、錯誤與 Token 更新。
+
+## T03 Discord 自然語言查詢
+
+完成 T01 Discord 設定與 T02 Google Calendar 授權後，在本機 `.env` 新增以下設定。未填 Gemini API key 或仍使用範例 placeholder 時，可以繼續執行 `!smoke`。
+
+| 環境變數 | 設定 |
+|---|---|
+| `GEMINI_API_KEY` | Gemini API key。請保存在本機。 |
+| `GEMINI_PARSER_MODEL` | 支援結構化輸出的解析模型，例如 `gemini-3.5-flash-lite`。 |
+| `GEMINI_GENERATOR_MODEL` | 支援結構化輸出的回覆模型，例如 `gemini-3.5-flash-lite`。 |
+| `APP_TIMEZONE` | 查詢及顯示用時區，預設 `Asia/Taipei`。 |
+
+[Gemini API key 指南](https://ai.google.dev/gemini-api/docs/api-key) · [Gemini 結構化輸出文件](https://ai.google.dev/gemini-api/docs/structured-output)
+
+### 真實端到端驗收
+
+1. 在測試日曆建立有起訖時間的數筆行程，另準備一段沒有定時行程的區間。用 T02 的 `calendar:list` 或 Google Calendar 核對測試資料。
+2. 在專案根目錄執行 `npm ci`、`npm run build`、`npm start`。等終端顯示 `Discord bot is ready.`，在私人伺服器的一般文字頻道測試。
+3. 用授權帳號分別發送「今天有什麼行程？」、「哥哥，明天有什麼事情要做？」與「幫我看看下週一到下週三的安排」。核對查詢日期、起訖時間、排序及原頻道回覆。再查詢預期為空的區間，確認回覆沒有定時行程。
+4. 發送「幫我看看行事曆」，應詢問日期。下一次發訊息時請提供完整查詢。發送新增或刪除請求，應收到唯讀功能的提示。用另一個帳號發送查詢，應無回覆。
+5. 以完整日期查一次跨月或跨年的區間。若要驗證 Calendar 失敗路徑，可暫用無法讀取的測試 Calendar ID 並重啟，確認回覆查詢失敗。測後還原設定並重啟。
+
+日期按 Discord 訊息時間與設定時區解讀。支援今天、明天、後天、昨天、上／本／這／下週的指定星期，以及包含年份的完整日期和兩端明確的日期區間。週從星期一開始，日期區間含首末日。小時或時段查詢、缺少年份的日期及無法確定的片語會要求補充完整日期。Google Calendar 的定時行程依實際起訖及時區顯示；服務用原有的區間重疊規則查詢。
+
+Gemini 解析階段收到單筆訊息、時間與時區。回覆階段只收到結果是空或有行程，由模型選擇符合結果的開場句，程式再排版日期及全部行程。Gemini 輸出無效或生成失敗時，程式用固定開場句呈現相同行程。用量資訊可用時，終端只記錄 Token 計數。
+
+執行 `npm run typecheck`、`npm run build` 和 `npm test` 可用固定時間及模擬依賴驗證 T01–T03。上述真實服務的驗收需另行執行。
