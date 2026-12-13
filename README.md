@@ -41,3 +41,37 @@ npm test
 ```
 
 `npm test` 會先編譯，再用模擬訊息及頻道發送函式驗證回覆、授權過濾與觸發條件。這些測試可離線執行，登入與伺服器權限請依上述步驟驗收。
+
+## T02 Google Calendar 唯讀查詢
+
+### Google Cloud 與本機設定
+
+1. 在 Google Cloud 選擇專案並啟用 **Google Calendar API**。在 **Google Auth Platform** 設定 OAuth 同意畫面，並在 **Data Access** 加入 `https://www.googleapis.com/auth/calendar.readonly`。若 Audience 為 **External** 且發布狀態為 **Testing**，把要授權的 Google 帳號加入 **Test users**。[Google Calendar Node.js 快速入門](https://developers.google.com/workspace/calendar/api/quickstart/nodejs)
+2. 建立 **Desktop app** 類型的 OAuth Client ID，下載 JSON 並存到 `.secrets/google-calendar/credentials.json`。若使用其他路徑，請將憑證與 Token 放在專案之外或 Git 已忽略的目錄。[Google 桌面應用程式 OAuth 指南](https://developers.google.com/identity/protocols/oauth2/native-app)
+3. 參考 `.env.example`，在本機 `.env` 加入下列設定。已有 `.env` 時，直接加入 Google 的設定即可。
+
+| 環境變數 | 用途 |
+|---|---|
+| `GOOGLE_CALENDAR_ID` | `primary` 代表授權帳號的主要日曆。其他日曆可在 Google Calendar 的 **設定 → 整合日曆** 查看 Calendar ID，並確認該帳號有查看行程詳細資料的權限。 |
+| `GOOGLE_CALENDAR_CREDENTIALS_PATH` | 下載的 Desktop app OAuth JSON 路徑 |
+| `GOOGLE_CALENDAR_TOKEN_PATH` | 本機 Token JSON 路徑。授權成功後建立，更新 Access Token 時寫回。 |
+
+相對路徑以專案根目錄為基準。每個 Token 檔對應一個授權帳號，請在需要使用該帳號時選擇相同的檔案。CLI 查詢結果包含行程內容，請依需要保管輸出。
+
+### 首次授權與查詢
+
+```sh
+npm ci
+npm run build
+npm run calendar:authorize
+```
+
+用可連到 CLI 所在主機的瀏覽器開啟終端顯示的 `http://127.0.0.1:<port>`。在 Google 選擇指定帳號並同意唯讀權限。授權流程使用短暫的 loopback callback、PKCE 與 state 驗證。終端顯示 `Google Calendar authorization saved.` 即完成。Google SDK 會在 Access Token 到期時使用已儲存的 Refresh Token 更新，程式會保留可用的 Refresh Token 並寫回更新後的資料。若 Refresh Token 失效，重新執行授權指令。Google 對 External / Testing 的 Calendar 授權所發出的 Refresh Token 會在 7 天後過期。[Google OAuth Token 到期說明](https://developers.google.com/identity/protocols/oauth2#expiration)
+
+```sh
+npm run calendar:list -- 2026-12-14T00:00:00+08:00 2026-12-15T00:00:00+08:00
+```
+
+使用帶有 `Z` 或 UTC offset 的完整時間戳，可附最多三位小數秒。請將例子的日期換成測試日曆中有定時行程的區間，再查一次預期沒有定時行程的區間。成功結果輸出 JSON，沒有符合事件時輸出 `[]`。結果包含與區間重疊、具有明確起訖時間的行程，按開始時間排序，時間輸出統一為 UTC。重複事件由 Google 展開為區間內的實例。回傳的 `calendarId` 使用設定值，無標題事件的 `title` 為空字串。API、授權或區間錯誤會顯示錯誤類別並以非零狀態結束。[Google Calendar 查詢參數](https://developers.google.com/workspace/calendar/api/v3/reference/events/list)
+
+上述 CLI 可獨立執行。使用 `npm run typecheck`、`npm run build` 和 `npm test` 驗證本地實作。測試以模擬 API 回應驗證分頁、排序、資料轉換、空結果、無效區間、錯誤與 Token 更新。

@@ -3,3 +3,8 @@ dist/
 .env
 .env.*
 !.env.example
+.secrets/
+.calendar-token-*/
+client_secret*.json
+credentials.json
+token.json

@@ -1,0 +1,83 @@
+import type { calendar_v3 } from "googleapis";
+import { CalendarError } from "./errors";
+import type { GoogleCalendarClient } from "./google-calendar-client";
+import type { CalendarEvent, TimeRange } from "./types";
+
+export class CalendarService {
+  constructor(
+    private readonly client: Pick<GoogleCalendarClient, "listEventsPage">,
+    private readonly calendarId: string,
+  ) {}
+
+  async listEvents(range: TimeRange): Promise<CalendarEvent[]> {
+    const start = parseTimestamp(range.start);
+    const end = parseTimestamp(range.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) {
+      throw new CalendarError("RANGE", "Specify valid start and end timestamps with a UTC offset. Start must precede end.");
+    }
+
+    // Google ignores fractional seconds on list bounds. Round outward, then filter at millisecond precision.
+    const query = {
+      start: new Date(Math.floor(start / 1_000) * 1_000).toISOString(),
+      end: new Date(Math.ceil(end / 1_000) * 1_000).toISOString(),
+    };
+    const events: CalendarEvent[] = [];
+    const pageTokens = new Set<string>();
+    let pageToken: string | undefined;
+    do {
+      const page = await this.client.listEventsPage(this.calendarId, query, pageToken);
+      for (const source of page.items ?? []) {
+        const event = toCalendarEvent(this.calendarId, source);
+        if (event && Date.parse(event.startTime) < end && Date.parse(event.endTime) > start) {
+          events.push(event);
+        }
+      }
+      pageToken = page.nextPageToken || undefined;
+      if (pageToken) {
+        if (pageTokens.has(pageToken)) {
+          throw new CalendarError("API", "Google Calendar returned a repeated page token.");
+        }
+        pageTokens.add(pageToken);
+      }
+    } while (pageToken);
+
+    return events.sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime));
+  }
+}
+
+function toCalendarEvent(calendarId: string, event: calendar_v3.Schema$Event): CalendarEvent | undefined {
+  if (event.status === "cancelled" || event.endTimeUnspecified || !event.start?.dateTime || !event.end?.dateTime) {
+    return undefined;
+  }
+  const start = parseTimestamp(event.start.dateTime);
+  const end = parseTimestamp(event.end.dateTime);
+  const updated = parseTimestamp(event.updated);
+  if (!event.id || !Number.isFinite(start) || !Number.isFinite(end) || end < start || !Number.isFinite(updated)) {
+    throw new CalendarError("API", "Google Calendar returned an invalid timed event.");
+  }
+  const properties = event.extendedProperties?.private;
+  return {
+    eventId: event.id,
+    calendarId,
+    title: event.summary ?? "",
+    startTime: new Date(start).toISOString(),
+    endTime: new Date(end).toISOString(),
+    createdBy: properties?.createdBy ?? null,
+    eventType: properties?.eventType ?? null,
+    channelId: properties?.channelId ?? null,
+    updatedAt: new Date(updated).toISOString(),
+  };
+}
+
+function parseTimestamp(value: string | null | undefined): number {
+  // Check the wall-clock portion as well as the offset. Date.parse alone rolls some invalid dates forward.
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.exec(value ?? "");
+  if (!match || !value) {
+    return NaN;
+  }
+  const local = new Date(`${match[1]}Z`);
+  if (!Number.isFinite(local.getTime()) || local.toISOString().slice(0, 19) !== match[1]) {
+    return NaN;
+  }
+  return Date.parse(value);
+}
