@@ -1,10 +1,17 @@
 import { type CalendarService, validateTimeRange } from "../calendar/calendar-service";
+import type { CreateEventWorkflow, DraftTurn } from "./create-workflow";
 import type { ParserOutput, ResponseContext } from "./types";
 
 export class WorkflowManager {
-  constructor(private readonly calendar: Pick<CalendarService, "listEvents">) {}
+  constructor(
+    private readonly calendar: Pick<CalendarService, "listEvents">,
+    private readonly createWorkflow?: Pick<CreateEventWorkflow, "handle">,
+  ) {}
 
-  async handleParsed(parsed: ParserOutput, timezone: string): Promise<ResponseContext> {
+  async handleParsed(parsed: ParserOutput, timezone: string, turn?: DraftTurn): Promise<ResponseContext> {
+    if ("relationship" in parsed) {
+      return this.createWorkflow && turn ? this.createWorkflow.handle(parsed, timezone, turn) : { type: "unsupported" };
+    }
     switch (parsed.intent) {
       case "needs_clarification":
         return { type: "clarification", reason: "date" };

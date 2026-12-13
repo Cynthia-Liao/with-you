@@ -36,7 +36,7 @@ async function main(): Promise<void> {
   if (apiKey && apiKey !== "your_gemini_api_key") {
     try {
       const { setupQueryHandler } = await import("./query/setup.js");
-      handleMessage = await setupQueryHandler(apiKey, process.env, pending);
+      handleMessage = await setupQueryHandler(apiKey, process.env, pending, pendingWorkflow);
     } catch {
       database.close();
       console.error("Cannot initialize Calendar query. Check the Gemini model settings and APP_TIMEZONE.");

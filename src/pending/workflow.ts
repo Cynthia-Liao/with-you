@@ -71,6 +71,10 @@ export class PendingActionWorkflow {
     return this.updateStored(action, { ...action, status: "CANCELLED", expiresAt: null, finishedAt: now.toISOString() }, now);
   }
 
+  getWaiting(reference: ActionReference): PendingAction & { status: WaitingStatus } {
+    return this.requireWaiting(reference, this.clock());
+  }
+
   beginExecution(reference: ActionReference): PendingAction {
     const now = this.clock();
     const action = this.requireWaiting(reference, now);

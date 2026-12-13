@@ -2,12 +2,36 @@ import type { calendar_v3 } from "googleapis";
 import { CalendarError } from "./errors";
 import type { GoogleCalendarClient } from "./google-calendar-client";
 import type { CalendarEvent, TimeRange } from "./types";
+import { durationMilliseconds, mergeBusy, parseTimestamp, subtractBusy, validateTimeRange } from "./time";
+export { validateTimeRange } from "./time";
 
 export class CalendarService {
   constructor(
-    private readonly client: Pick<GoogleCalendarClient, "listEventsPage">,
+    private readonly client: Pick<GoogleCalendarClient, "listEventsPage"> & Partial<Pick<GoogleCalendarClient, "listBusy">>,
     private readonly calendarId: string,
   ) {}
+
+  async checkConflict(range: TimeRange): Promise<TimeRange[]> {
+    return this.busyWithin(range);
+  }
+
+  async findAvailableSlots(range: TimeRange, duration: number): Promise<{ slots: TimeRange[]; busy: TimeRange[] }> {
+    const minimum = durationMilliseconds(duration);
+    const busy = await this.busyWithin(range);
+    const slots = subtractBusy(range, busy).filter((slot) => {
+      const { start, end } = validateTimeRange(slot);
+      return end - start >= minimum;
+    });
+    return { slots, busy };
+  }
+
+  private async busyWithin(range: TimeRange): Promise<TimeRange[]> {
+    validateTimeRange(range);
+    if (!this.client.listBusy) {
+      throw new CalendarError("API", "Google Calendar busy lookup is unavailable.");
+    }
+    return mergeBusy(await this.client.listBusy(this.calendarId, range), range);
+  }
 
   async listEvents(range: TimeRange): Promise<CalendarEvent[]> {
     const { start, end } = validateTimeRange(range);
@@ -41,15 +65,6 @@ export class CalendarService {
   }
 }
 
-export function validateTimeRange(range: TimeRange): { start: number; end: number } {
-  const start = parseTimestamp(range.start);
-  const end = parseTimestamp(range.end);
-  if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) {
-    throw new CalendarError("RANGE", "Specify valid start and end timestamps with a UTC offset. Start must precede end.");
-  }
-  return { start, end };
-}
-
 function toCalendarEvent(calendarId: string, event: calendar_v3.Schema$Event): CalendarEvent | undefined {
   if (event.status === "cancelled" || event.endTimeUnspecified || !event.start?.dateTime || !event.end?.dateTime) {
     return undefined;
@@ -72,17 +87,4 @@ function toCalendarEvent(calendarId: string, event: calendar_v3.Schema$Event): C
     channelId: properties?.channelId ?? null,
     updatedAt: new Date(updated).toISOString(),
   };
-}
-
-function parseTimestamp(value: string | null | undefined): number {
-  // Check the wall-clock portion as well as the offset. Date.parse alone rolls some invalid dates forward.
-  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.exec(value ?? "");
-  if (!match || !value) {
-    return NaN;
-  }
-  const local = new Date(`${match[1]}Z`);
-  if (!Number.isFinite(local.getTime()) || local.toISOString().slice(0, 19) !== match[1]) {
-    return NaN;
-  }
-  return Date.parse(value);
 }
