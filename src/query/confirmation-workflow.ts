@@ -5,6 +5,8 @@ import { durationMinutes, parseTimestamp, validateTimeRange } from "../calendar/
 import { eventSource, type CalendarEvent, type CreateEventInput } from "../calendar/types";
 import type { PendingAction } from "../pending/types";
 import { PendingActionError, type PendingActionWorkflow } from "../pending/workflow";
+import type { ReminderSync } from "../reminder/sync";
+import type { ReminderSyncResult } from "../reminder/types";
 import type { PendingActionRepository } from "../storage/pending-action-repository";
 import type { CreateEventWorkflow } from "./create-workflow";
 import type { ButtonCommand, ConfirmationResponse, ResponseContext } from "./types";
@@ -20,6 +22,7 @@ export class ConfirmationWorkflow {
     private readonly pending: Pick<PendingActionWorkflow, "getWaiting" | "cancel" | "beginExecution" | "recordExecution" | "finishExecution">,
     private readonly getCalendar: () => Promise<WriteCalendar>,
     private readonly drafts: Pick<CreateEventWorkflow, "refreshAfterConflict">,
+    private readonly reminders?: Pick<ReminderSync, "syncEvent">,
   ) {}
 
   async handle(command: ButtonCommand, timezone: string): Promise<ResponseContext> {
@@ -28,7 +31,7 @@ export class ConfirmationWorkflow {
     try {
       const current = this.repository.get(reference.id);
       if (!ownsCreate(current, command)) return notice("invalid");
-      if (current.status === "COMPLETED") return notice("already_completed");
+      if (current.status === "COMPLETED" || current.status === "PARTIALLY_COMPLETED") return notice("already_completed");
       if (current.status === "EXECUTING") return notice("unknown");
       if (current.status !== "AWAITING_CONFIRMATION") return notice("invalid");
       const waiting = this.pending.getWaiting(reference);
@@ -68,7 +71,7 @@ export class ConfirmationWorkflow {
       if (error instanceof PendingActionError) {
         const current = this.repository.get(reference.id);
         if (ownsCreate(current, command)) {
-          if (current.status === "COMPLETED") return notice("already_completed");
+          if (current.status === "COMPLETED" || current.status === "PARTIALLY_COMPLETED") return notice("already_completed");
           if (current.status === "EXECUTING") return notice("unknown");
         }
         return notice("invalid");
@@ -92,7 +95,7 @@ export class ConfirmationWorkflow {
           const calendar = await this.getCalendar();
           if (execution.calendarId !== calendar.calendarId) continue;
           const event = await this.verify(calendar, input);
-          if (event) this.finishSuccess(action, event);
+          if (event) this.finishSuccess(action, event, this.reminders ? reminderFailure("STARTUP_RECOVERY_DEFERRED") : undefined);
         }
       } catch {
         // A failed check or concurrent version change leaves the durable state authoritative.
@@ -120,12 +123,20 @@ export class ConfirmationWorkflow {
       event = await this.verify(calendar, input);
     }
     if (!event) return notice("unknown");
+    let reminders: ReminderSyncResult | undefined;
+    if (this.reminders) {
+      try {
+        reminders = this.reminders.syncEvent(event);
+      } catch {
+        reminders = reminderFailure("REMINDER_REGISTRATION_FAILED");
+      }
+    }
     try {
-      this.finishSuccess(action, event);
+      this.finishSuccess(action, event, reminders);
     } catch {
       return notice("unknown");
     }
-    return { type: "event_created", event, timezone };
+    return { type: "event_created", event, timezone, ...(reminders && { reminders }) };
   }
 
   private async verify(calendar: WriteCalendar, input: CreateEventInput): Promise<CalendarEvent | null> {
@@ -137,9 +148,15 @@ export class ConfirmationWorkflow {
     }
   }
 
-  private finishSuccess(action: PendingAction, event: CalendarEvent): void {
-    this.pending.finishExecution(action, "COMPLETED", { eventId: event.eventId, calendarId: event.calendarId, outcome: "created" });
+  private finishSuccess(action: PendingAction, event: CalendarEvent, reminders?: ReminderSyncResult): void {
+    this.pending.finishExecution(action, reminders?.outcome === "PARTIAL" ? "PARTIALLY_COMPLETED" : "COMPLETED", {
+      eventId: event.eventId, calendarId: event.calendarId, outcome: "created", ...(reminders && { reminders }),
+    });
   }
+}
+
+function reminderFailure(errorCode: string): ReminderSyncResult {
+  return { outcome: "PARTIAL", records: [], errorCode };
 }
 
 function ownsCreate(action: PendingAction | undefined, command: ButtonCommand): action is CreateAction {

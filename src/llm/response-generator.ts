@@ -1,11 +1,16 @@
 import { Temporal } from "@js-temporal/polyfill";
 import type { TimeRange } from "../calendar/types";
 import type { CreateResponse, ResponseContext } from "../query/types";
-import type { LlmClient } from "./client";
-import { responsePrompt } from "./response-prompt";
+import type { ReminderSyncResult } from "../reminder/types";
+import type { LlmClient, LlmRequestOptions } from "./client";
+import { reminderPrompt, responsePrompt } from "./response-prompt";
 
 const eventOpenings = ["這段期間的行程如下。", "幫你查到了，行程如下。"];
 const emptyOpenings = ["這段期間沒有定時行程。", "查過了，這段期間沒有定時行程。"];
+const reminderOpenings = {
+  BEFORE_START: ["可以先收個尾，準備一下需要的東西。", "可以留點時間做開始前的準備。"],
+  AT_START: ["準備好了就可以開始。", "可以從手邊的第一步開始。"],
+};
 
 export class ResponseGenerator {
   constructor(private readonly client?: Pick<LlmClient, "generateJson">, private readonly model?: string) {}
@@ -24,8 +29,10 @@ export class ResponseGenerator {
         return "這次沒能解析你的訊息，可以再試一次嗎？";
       case "query_result":
         return this.generateQueryResult(context);
+      case "reminder":
+        return this.generateReminder(context);
       case "event_created":
-        return `已新增行程「${literalTitle(context.event.title)}」。\n${readableRange({ start: context.event.startTime, end: context.event.endTime }, context.timezone)}`;
+        return `已新增行程「${literalTitle(context.event.title)}」。\n${readableRange({ start: context.event.startTime, end: context.event.endTime }, context.timezone)}${reminderSummary(context.reminders)}`;
       case "event_write_failed":
         return context.authorization
           ? "Google Calendar 拒絕新增。請確認日曆寫入權限並執行 npm run calendar:authorize 重新授權，再重啟 Bot。"
@@ -39,24 +46,8 @@ export class ResponseGenerator {
 
   private async generateQueryResult(context: Extract<ResponseContext, { type: "query_result" }>): Promise<string> {
     const hasEvents = context.events.length > 0;
-    const options = hasEvents ? eventOpenings : emptyOpenings;
-    let opening = options[0];
-    try {
-      const result = this.model && await this.client?.generateJson(this.model, responsePrompt, {
-        result: hasEvents ? "has_events" : "empty",
-      }, {
-        type: "object",
-        properties: { opening: { type: "string", enum: options } },
-        required: ["opening"],
-        additionalProperties: false,
-      });
-      if (result && typeof result === "object" && Object.keys(result).length === 1 &&
-          "opening" in result && typeof result.opening === "string" && options.includes(result.opening)) {
-        opening = result.opening;
-      }
-    } catch {
-      // Use the default opening if Gemini is unavailable.
-    }
+    const opening = await this.chooseLine(responsePrompt, { result: hasEvents ? "has_events" : "empty" },
+      hasEvents ? eventOpenings : emptyOpenings);
 
     const { range, timezone } = context;
     const first = Temporal.Instant.from(range.start).toZonedDateTimeISO(timezone).toPlainDate().toString();
@@ -66,6 +57,43 @@ export class ResponseGenerator {
     const lines = context.events.map((event) =>
       `- ${formatTime(event.startTime, timezone)} ～ ${formatTime(event.endTime, timezone)} ｜ ${literalTitle(event.title)}`);
     return [opening, `${dates}（${timezone}）`, ...lines].join("\n");
+  }
+
+  private async generateReminder(context: Extract<ResponseContext, { type: "reminder" }>): Promise<string> {
+    const { reminderType, minutesUntilStart, title, startTime, timezone } = context;
+    const line = await this.chooseLine(reminderPrompt, { reminderType, minutesUntilStart }, reminderOpenings[reminderType],
+      { timeoutMs: 3_000, retries: 0 });
+    const start = Temporal.Instant.from(startTime).toZonedDateTimeISO(timezone);
+    const time = `${readableDate(start)} ${readableTime(start)}`;
+    const characters = Array.from(title);
+    const displayTitle = characters.length > 300 ? `${characters.slice(0, 300).join("")}…` : title;
+    const event = `「${literalTitle(displayTitle)}」`;
+    const fact = minutesUntilStart > 0
+      ? `約 ${minutesUntilStart} 分鐘後就到${event}的開始時間囉（${time}）。`
+      : `已到${event}預定的開始時間（${time}）。`;
+    return fact + line;
+  }
+
+  private async chooseLine(prompt: string, input: object, options: string[], request?: LlmRequestOptions): Promise<string> {
+    try {
+      const schema = {
+        type: "object",
+        properties: { opening: { type: "string", enum: options } },
+        required: ["opening"],
+        additionalProperties: false,
+      };
+      const result = this.model && (request
+        ? await this.client?.generateJson(this.model, prompt, input, schema, request)
+        : await this.client?.generateJson(this.model, prompt, input, schema));
+      if (result && typeof result === "object" && Object.keys(result).length === 1 &&
+          "opening" in result && typeof result.opening === "string" && options.includes(result.opening)) {
+        return result.opening;
+      }
+    } catch {
+      // Use the default opening if Gemini is unavailable.
+    }
+
+    return options[0];
   }
 }
 
@@ -114,13 +142,30 @@ function renderDraft(response: CreateResponse): string {
 function readableRange(range: TimeRange, timezone: string): string {
   const start = Temporal.Instant.from(range.start).toZonedDateTimeISO(timezone);
   const end = Temporal.Instant.from(range.end).toZonedDateTimeISO(timezone);
-  const time = (value: typeof start) => {
-    const local = value.toPlainTime();
-    return local.toString({ smallestUnit: local.millisecond ? "millisecond" : local.second ? "second" : "minute" });
-  };
-  const date = (value: typeof start) => `${value.year}年${value.month}月${value.day}日`;
-  const endDate = start.toPlainDate().equals(end.toPlainDate()) ? "" : `${date(end)} `;
-  return `${date(start)} ${time(start)} ～ ${endDate}${time(end)}（${timezone}）`;
+  const endDate = start.toPlainDate().equals(end.toPlainDate()) ? "" : `${readableDate(end)} `;
+  return `${readableDate(start)} ${readableTime(start)} ～ ${endDate}${readableTime(end)}（${timezone}）`;
+}
+
+function readableDate(value: Temporal.ZonedDateTime): string {
+  return `${value.year}年${value.month}月${value.day}日`;
+}
+
+function readableTime(value: Temporal.ZonedDateTime): string {
+  const local = value.toPlainTime();
+  return local.toString({ smallestUnit: local.millisecond ? "millisecond" : local.second ? "second" : "minute" });
+}
+
+function reminderSummary(result?: ReminderSyncResult): string {
+  if (!result) return "";
+  const scheduled = result.records.filter((record) => record.status === "SCHEDULED")
+    .map((record) => record.reminderType === "BEFORE_START" ? "開始前十分鐘" : "開始當下");
+  const lines = [];
+  if (scheduled.length) lines.push(`已安排${scheduled.join("及")}的提醒。`);
+  if (result.outcome === "PARTIAL") lines.push("提醒尚未完整建立。");
+  if (result.records.length && result.records.every((record) => record.status === "SKIPPED_PAST")) {
+    lines.push("這筆行程的提醒時間已過。");
+  }
+  return lines.length ? "\n" + lines.join("\n") : "";
 }
 
 function formatRange(range: TimeRange, timezone: string): string {

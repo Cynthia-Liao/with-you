@@ -181,3 +181,30 @@ npm test
 ```
 
 本地測試使用模擬 Discord、Gemini 和 Google Calendar，以及獨立 SQLite。以上實機驗收需要另行執行。
+
+## T07 主動提醒
+
+沿用 T06 的 Google Calendar 授權、`APP_TIMEZONE`、Gemini 模型與 `SQLITE_DATABASE_PATH`。Bot 需在來源 Discord 文字頻道具備 **View Channel** 與 **Send Messages**。透過自然語言或按鈕確認新增成功後，Bot 會在同一頻道於開始前十分鐘及開始當下發送提醒。若確認時已錯過其中一個提醒時間，只註冊仍有效的提醒。
+
+### 真實端到端驗收會建立 Calendar 事件並發送 Discord 訊息
+
+1. 使用私人 Discord 頻道及專用測試日曆。完成 T06 授權，確認 Gemini 環境變數已設定，執行 `npm run build` 和 `npm start`。
+2. 用授權帳號指定一段開始時間距現在 12–15 分鐘的單日空檔，請 Bot 建立以 `[T07 TEST A]` 為前綴的行程。按「確認新增」後確認日曆恰有一筆事件，且回覆顯示已安排兩次提醒。
+3. 保持 Bot 執行，不發送其他訊息。確認兩則提醒各出現一次，均在建立事件的頻道，文字中的名稱與開始時間正確。
+4. 重做一次並以「就這個吧」確認。這次用 `[T07 TEST B]`，將事件設在距現在約五分鐘的不重疊時段，應只有開始提醒。另可先建立一筆測試事件，再於第一次提醒前在 Google Calendar 網頁刪除或改其開始時間，確認沒有收到舊時間的提醒。
+5. 驗收後在 Google Calendar 網頁手動清理 `[T07 TEST ...]` 事件。可用 SQLite 檢視器開啟測試資料庫，查看 `reminders` 表的 `status`、`sent_at` 和 `error_code`。
+
+### 送達與執行限制
+
+- 提醒註冊時先寫 SQLite。唯一鍵為日曆 ID、事件 ID、UTC 正規化開始時間及類型。排程 timer 存在 Bot 記憶體，關閉時會取消等待中的 timer。
+- 同一筆提醒須先以 SQLite 原子更新從 `PENDING` 取得 `SENDING`，再查證 Google Calendar 的事件、來源與時間。timer 最多容許 60 秒的執行延遲。Gemini 只有一次、三秒的請求額度。行程名稱與開始時間由程式填入，模型失敗時仍使用固定模板。
+- Discord 回應成功才寫入 `SENT` 和 `sent_at`。發送結果不明會保留錯誤碼，不由應用程式補送。Discord 的短期 nonce 去重可降低傳輸重複風險。若 Discord 成功後、本地寫入前程序中斷，紀錄可能留在 `SENDING`，跨系統送達沒有 exactly-once 保證。[Discord Create Message](https://docs.discord.com/developers/resources/message#create-message)
+- Calendar 已寫入而提醒註冊不完整時，操作標記為 `PARTIALLY_COMPLETED`，保存事件 ID 及每筆提醒的註冊結果。Bot 重啟後仍會查證 T06 的 Calendar 寫入，但本階段不從 SQLite 恢復提醒 timer。事件改期時會跳過舊提醒，新的時間需要後續同步功能。
+
+```sh
+npm run test:reminder
+npm run typecheck
+npm test
+```
+
+本地測試使用假時鐘、獨立 SQLite 及模擬的 Discord、Gemini 和 Calendar。
