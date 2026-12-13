@@ -1,30 +1,42 @@
 import { ChannelType, Client, Events, GatewayIntentBits } from "discord.js";
+import type { HandleMessage } from "../query/message-handler";
 import { sendToChannel } from "./notification-service";
 
-export function registerMessageListener(client: Client, allowedUserId: string): void {
+export function registerMessageListener(client: Client, allowedUserId: string, handleMessage?: HandleMessage): void {
   client.on(Events.MessageCreate, async (message) => {
     if (message.author.bot || message.author.id !== allowedUserId) {
       return;
     }
 
-    if (message.content !== "!smoke" || message.channel.type !== ChannelType.GuildText) {
+    const channel = message.channel;
+    if (channel.type !== ChannelType.GuildText || !message.content.trim()) {
       return;
     }
 
     try {
-      await sendToChannel(message.channel, "Discord smoke test OK");
+      if (message.content === "!smoke") {
+        await sendToChannel(channel, "Discord smoke test OK");
+      } else if (handleMessage) {
+        await handleMessage({
+          userId: message.author.id,
+          channelId: message.channelId,
+          messageId: message.id,
+          text: message.content,
+          receivedAt: message.createdAt.toISOString(),
+        }, (content) => sendToChannel(channel, content));
+      }
     } catch {
-      console.error("Discord smoke test reply failed. Check the bot's channel permissions and connection.");
+      console.error("Discord reply failed. Check the bot's channel permissions and connection.");
     }
   });
 }
 
-export async function startDiscordBot(token: string, allowedUserId: string): Promise<void> {
+export async function startDiscordBot(token: string, allowedUserId: string, handleMessage?: HandleMessage): Promise<void> {
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
   });
 
-  registerMessageListener(client, allowedUserId);
+  registerMessageListener(client, allowedUserId, handleMessage);
   client.once(Events.ClientReady, () => console.log("Discord bot is ready."));
   client.on(Events.Error, () => console.error("Discord client error. Check the connection."));
 

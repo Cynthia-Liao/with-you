@@ -10,11 +10,7 @@ export class CalendarService {
   ) {}
 
   async listEvents(range: TimeRange): Promise<CalendarEvent[]> {
-    const start = parseTimestamp(range.start);
-    const end = parseTimestamp(range.end);
-    if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) {
-      throw new CalendarError("RANGE", "Specify valid start and end timestamps with a UTC offset. Start must precede end.");
-    }
+    const { start, end } = validateTimeRange(range);
 
     // Google ignores fractional seconds on list bounds. Round outward, then filter at millisecond precision.
     const query = {
@@ -43,6 +39,15 @@ export class CalendarService {
 
     return events.sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime));
   }
+}
+
+export function validateTimeRange(range: TimeRange): { start: number; end: number } {
+  const start = parseTimestamp(range.start);
+  const end = parseTimestamp(range.end);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) {
+    throw new CalendarError("RANGE", "Specify valid start and end timestamps with a UTC offset. Start must precede end.");
+  }
+  return { start, end };
 }
 
 function toCalendarEvent(calendarId: string, event: calendar_v3.Schema$Event): CalendarEvent | undefined {
