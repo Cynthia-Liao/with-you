@@ -1,4 +1,5 @@
 import type { CalendarEvent, TimeRange } from "../calendar/types";
+import type { ActiveStatus, PendingAction } from "../pending/types";
 
 export interface MessageInput {
   userId: string;
@@ -12,6 +13,7 @@ export interface ParserInput {
   currentMessage: string;
   now: string;
   timezone: string;
+  activePendingAction?: { actionType: PendingAction["actionType"]; status: ActiveStatus };
 }
 
 export type ParserOutput =

@@ -1,6 +1,6 @@
 import { ChannelType, Client, Events, GatewayIntentBits } from "discord.js";
 import type { HandleMessage } from "../query/message-handler";
-import { sendToChannel } from "./notification-service";
+import { createChannelNotifier, sendToChannel, type ChannelNotifier } from "./notification-service";
 
 export function registerMessageListener(client: Client, allowedUserId: string, handleMessage?: HandleMessage): void {
   client.on(Events.MessageCreate, async (message) => {
@@ -31,14 +31,23 @@ export function registerMessageListener(client: Client, allowedUserId: string, h
   });
 }
 
-export async function startDiscordBot(token: string, allowedUserId: string, handleMessage?: HandleMessage): Promise<void> {
+export async function startDiscordBot(
+  token: string,
+  allowedUserId: string,
+  handleMessage?: HandleMessage,
+  onReady?: (notify: ChannelNotifier) => void,
+): Promise<() => Promise<void>> {
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
   });
 
   registerMessageListener(client, allowedUserId, handleMessage);
-  client.once(Events.ClientReady, () => console.log("Discord bot is ready."));
+  client.once(Events.ClientReady, () => {
+    console.log("Discord bot is ready.");
+    onReady?.(createChannelNotifier(client));
+  });
   client.on(Events.Error, () => console.error("Discord client error. Check the connection."));
 
   await client.login(token);
+  return () => client.destroy();
 }

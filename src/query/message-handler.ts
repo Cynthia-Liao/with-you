@@ -1,5 +1,6 @@
 import type { LlmParser } from "../llm/parser";
 import type { ResponseGenerator } from "../llm/response-generator";
+import type { PendingActionRepository } from "../storage/pending-action-repository";
 import { buildParserInput } from "./conversation-manager";
 import type { MessageInput, ParserOutput, ResponseContext } from "./types";
 import type { WorkflowManager } from "./workflow-manager";
@@ -11,17 +12,17 @@ export function createMessageHandler(
   parser: Pick<LlmParser, "parse">,
   workflow: Pick<WorkflowManager, "handleParsed">,
   generator: Pick<ResponseGenerator, "generate">,
+  pending?: Pick<PendingActionRepository, "findActive">,
 ): HandleMessage {
   return async (message, notify) => {
-    const input = buildParserInput(message, timezone);
     let parsed: ParserOutput | undefined;
     try {
-      parsed = await parser.parse(input);
+      parsed = await parser.parse(buildParserInput(message, timezone, pending));
     } catch {
       // Invalid or failed parsing never reaches the workflow.
     }
     const context: ResponseContext = parsed
-      ? await workflow.handleParsed(parsed, input.timezone)
+      ? await workflow.handleParsed(parsed, timezone)
       : { type: "error", source: "parser" };
     await notify(await generator.generate(context));
   };

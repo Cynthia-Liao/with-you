@@ -102,3 +102,21 @@ npm run calendar:list -- 2026-12-14T00:00:00+08:00 2026-12-15T00:00:00+08:00
 Gemini 解析階段收到單筆訊息、時間與時區。回覆階段只收到結果是空或有行程，由模型選擇符合結果的開場句，程式再排版日期及全部行程。Gemini 輸出無效或生成失敗時，程式用固定開場句呈現相同行程。用量資訊可用時，終端只記錄 Token 計數。
 
 執行 `npm run typecheck`、`npm run build` 和 `npm test` 可用固定時間及模擬依賴驗證 T01–T03。上述真實服務的驗收需另行執行。
+
+## T04 Pending Action 與 SQLite
+
+Bot 使用 Node.js 內建的 `node:sqlite`。啟動時會建立 SQLite 資料庫與資料表，預設位置是專案根目錄下的 `.data/with-you.sqlite`。可以在本機 `.env` 用 `SQLITE_DATABASE_PATH` 指定其他位置。請使用專案外或 Git 已忽略的路徑保存資料庫與 SQLite 附屬檔案。Node.js 22.22.2 執行時會顯示 SQLite 的實驗性警告。[Node.js SQLite 文件](https://nodejs.org/api/sqlite.html)
+
+Pending Action 自 `COLLECTING` 開始，等待期限為五分鐘。有效的草稿補充或等待狀態轉換會遞增版本並重新計時。Workflow 更新時會核對操作 ID、使用者、來源頻道與版本。每位使用者的進行中操作受 SQLite 唯一索引約束，操作終止後原紀錄會保留。測試可直接呼叫 Workflow 的建立、更新、取消及執行狀態方法。
+
+Discord 就緒後會立即掃描已逾時的等待中操作，執行期間每秒檢查一次。尚未逾時的操作沿用資料庫中的原期限。已逾時的操作先保存為 `EXPIRED`，再嘗試通知原頻道。通知失敗時會記錄錯誤，保留終止資料。`EXECUTING` 仍佔用該使用者的操作名額，重啟或經過五分鐘都不會觸發重跑或逾時。
+
+同一使用者在原頻道的有效操作，會以 `actionType` 與 `status` 提供給 Parser。操作草稿、候選行程、識別碼與歷史資料留在本機。自然語言查詢仍沿用 T03 流程，查詢時不會更新草稿或重設等待期限。
+
+```sh
+npm run test:pending
+npm run typecheck
+npm test
+```
+
+測試會使用臨時 SQLite 檔案，模擬時間及 Discord 發送。可驗證資料還原、同一使用者的並行建立限制、版本檢查、五分鐘邊界、重啟恢復與終止紀錄。

@@ -1,4 +1,16 @@
-import type { TextChannel } from "discord.js";
+import { ChannelType, type Client, type TextChannel } from "discord.js";
+
+export type ChannelNotifier = (channelId: string, content: string) => Promise<void>;
+
+export function createChannelNotifier(client: Pick<Client, "channels">): ChannelNotifier {
+  return async (channelId, content) => {
+    const channel = await client.channels.fetch(channelId);
+    if (channel?.type !== ChannelType.GuildText) {
+      throw new Error("Discord notification requires an accessible text channel.");
+    }
+    await sendToChannel(channel, content);
+  };
+}
 
 export async function sendToChannel(channel: TextChannel, content: string): Promise<void> {
   const maxLength = 2_000;
