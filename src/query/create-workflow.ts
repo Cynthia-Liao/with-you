@@ -1,0 +1,206 @@
+import type { CalendarService } from "../calendar/calendar-service";
+import { clockOptions, localDate, numeral, windowFor } from "../calendar/scheduling-policy";
+import { contains, eventEnd } from "../calendar/time";
+import type { TimeRange } from "../calendar/types";
+import { isDeepStrictEqual } from "node:util";
+import type { CreateEventPayload, PendingAction } from "../pending/types";
+import { PendingActionError, type PendingActionWorkflow } from "../pending/workflow";
+import { assignTimes, DraftInputError, editDraft } from "./create-draft";
+import type { CreateResponse, MessageInput, ParserOutput, ResponseContext } from "./types";
+
+type CreateCommand = Extract<ParserOutput, { relationship: string }>;
+type CreateAction = Extract<PendingAction, { actionType: "create" }>;
+export interface DraftTurn {
+  message: MessageInput;
+  active?: PendingAction;
+}
+
+export class CreateEventWorkflow {
+  constructor(
+    private readonly calendar: Pick<CalendarService, "checkConflict" | "findAvailableSlots">,
+    private readonly pending: Pick<PendingActionWorkflow, "create" | "getWaiting" | "update" | "cancel">,
+  ) {}
+
+  async handle(command: CreateCommand, timezone: string, turn: DraftTurn): Promise<ResponseContext> {
+    try {
+      return await this.handleTurn(command, timezone, turn);
+    } catch (error) {
+      if (error instanceof DraftInputError) {
+        return { type: "draft_clarification", question: error.message };
+      }
+      if (error instanceof PendingActionError) {
+        if (error.code === "ACTIVE_EXISTS") return notice("blocked");
+        if (error.code === "EXPIRED" || error.code === "NOT_FOUND") return notice("inactive");
+        if (error.code === "STALE_VERSION" || error.code === "INVALID_STATE") return notice("stale");
+      }
+      return { type: "error", source: "draft" };
+    }
+  }
+
+  private async handleTurn(command: CreateCommand, timezone: string, { message, active }: DraftTurn): Promise<ResponseContext> {
+    if (command.intent === "new_operation") {
+      return active ? notice("blocked") : { type: "unsupported" };
+    }
+    if (command.intent === "create_event") {
+      if (active) return notice("blocked");
+      const { payload, question } = editDraft({}, command.fields, command.dateText, message.receivedAt, timezone);
+      const saved = this.pending.create(message, { actionType: "create", payload });
+      if (saved.actionType !== "create") throw new Error("Unexpected draft type.");
+      return question ? { type: "draft_clarification", question } : this.evaluate(saved, timezone);
+    }
+    if (!active) return notice("inactive");
+    if (active.userId !== message.userId || active.channelId !== message.channelId || active.actionType !== "create") {
+      return notice("blocked");
+    }
+    const saved = this.pending.getWaiting(active);
+    if (saved.actionType !== "create") return notice("blocked");
+    const { versionText } = command.fields;
+    if (versionText && readVersion(versionText) !== saved.version) return notice("stale");
+
+    switch (command.intent) {
+      case "cancel_draft":
+        this.pending.cancel(saved);
+        return notice("cancelled");
+      case "confirm_draft":
+        return saved.status === "AWAITING_CONFIRMATION" ? notice("confirmation_only") : notice("stale");
+      case "select_slot":
+        return this.selectSlot(saved, command, timezone, message.receivedAt);
+      case "resolve_ambiguity":
+        if (!command.fields.resolution) {
+          return { type: "draft_clarification", question: "請說明要保留原時長、原開始或原結束時間。" };
+        }
+        break;
+    }
+
+    const { payload, question } = editDraft(saved.payload, command.fields, command.dateText, message.receivedAt, timezone);
+    const edited = !isDeepStrictEqual(saved.payload, payload);
+    const current = edited ? this.invalidate(saved, payload) : saved;
+    if (question) return { type: "draft_clarification", question };
+    if (!edited && current.status !== "COLLECTING") {
+      return { type: "draft_clarification", question: "請提供要補充的資料，或說明要修改哪個欄位。" };
+    }
+    return this.evaluate(current, timezone);
+  }
+
+  private async selectSlot(
+    action: CreateAction, command: CreateCommand, timezone: string, now: string,
+  ): Promise<ResponseContext> {
+    const { candidateSlots, durationMinutes, localDate: date } = action.payload;
+    if (action.status !== "AWAITING_SELECTION" || !candidateSlots?.length || !durationMinutes || !date) {
+      return notice("invalid_selection");
+    }
+    const { selectionText, versionText, startTime } = command.fields;
+    const ordinal = selectionText && readOrdinal(selectionText);
+    if (selectionText && (!ordinal || !candidateSlots[ordinal - 1] || (!startTime && !versionText))) {
+      return notice("invalid_selection");
+    }
+    if (!selectionText && !startTime) return notice("invalid_selection");
+    if (command.dateText) {
+      const selectedDate = editDraft({}, {}, command.dateText, now, timezone).payload.localDate;
+      if (selectedDate !== date) return notice("invalid_selection");
+    }
+    const slots = ordinal ? [candidateSlots[ordinal - 1]] : candidateSlots;
+    const starts = startTime ? clockOptions(startTime, date, timezone, command.fields.dayPeriod) : [slots[0].start];
+    const selections = starts.map((start) => ({ start, end: eventEnd(start, durationMinutes) }))
+      .filter((range) => slots.some((slot) => contains(slot, range)));
+    if (selections.length !== 1) return notice("invalid_selection");
+    const [{ start, end }] = selections;
+    const payload = { ...action.payload };
+    assignTimes(payload, start, end, durationMinutes, timezone);
+    return this.evaluate(this.invalidate(action, payload), timezone);
+  }
+
+  private invalidate(action: CreateAction, payload: CreateEventPayload): CreateAction {
+    delete payload.candidateSlots;
+    return this.save(action, payload, "COLLECTING");
+  }
+
+  private async evaluate(action: CreateAction, timezone: string): Promise<ResponseContext> {
+    const payload = action.payload;
+    const { title, startTime, endTime, durationMinutes, localDate: date, preferredTimeRange } = payload;
+    const requestedSearch = preferredTimeRange ?? payload.conflictSearchRange;
+    if (payload.pendingClarification) {
+      return { type: "draft_clarification", question: "請先回答要保留的時間資訊，或提供新的完整起訖。" };
+    }
+    const missing: string[] = [];
+    if (!title) missing.push("行程名稱");
+    if (!date) missing.push("日期");
+    if (startTime || endTime) {
+      if (!startTime || !endTime) missing.push(startTime ? "結束時間或時長" : "開始時間或時長");
+    } else {
+      if (!requestedSearch) missing.push("確切時間或偏好範圍");
+      if (requestedSearch && !durationMinutes) missing.push("活動時長");
+    }
+    if (missing.length) return { type: "draft_missing", fields: missing };
+
+    if (startTime && endTime && title) {
+      const range = { start: startTime, end: endTime };
+      let busy: TimeRange[];
+      try {
+        busy = await this.calendar.checkConflict(range);
+      } catch {
+        return { type: "error", source: "calendar" };
+      }
+      if (!busy.length) {
+        const current = this.save(action, payload, "AWAITING_CONFIRMATION");
+        return { type: "draft_ready", title, range, version: current.version, timezone };
+      }
+      const search = preferredTimeRange ?? windowFor(localDate(startTime, timezone), timezone, "conflict");
+      if (search && durationMinutes) return this.findSlots(action, search, durationMinutes, timezone, range);
+      return { type: "draft_clarification", question: "這個時段已有行程，請提供其他搜尋範圍。" };
+    }
+    if (requestedSearch && durationMinutes) {
+      return this.findSlots(action, requestedSearch, durationMinutes, timezone);
+    }
+    return { type: "draft_missing", fields: ["日期與時間"] };
+  }
+
+  private async findSlots(
+    action: CreateAction, search: TimeRange, duration: number, timezone: string, conflict?: TimeRange,
+  ): Promise<ResponseContext> {
+    let availability: Awaited<ReturnType<CalendarService["findAvailableSlots"]>>;
+    try {
+      availability = await this.calendar.findAvailableSlots(search, duration);
+    } catch {
+      return { type: "error", source: "calendar" };
+    }
+    const { slots, busy } = availability;
+    const payload = { ...action.payload };
+    // When an exact request conflicts, carry the duration and preference into the alternative search.
+    if (conflict) {
+      delete payload.startTime;
+      delete payload.endTime;
+      if (!payload.preferredTimeRange) payload.conflictSearchRange = search;
+    }
+    if (!slots.length) {
+      delete payload.candidateSlots;
+      this.save(action, payload, "COLLECTING");
+      return { type: "draft_no_slots", busy, search, duration, conflict, timezone };
+    }
+    payload.candidateSlots = slots;
+    const saved = this.save(action, payload, "AWAITING_SELECTION");
+    return { type: "draft_slots", slots, duration, conflict, version: saved.version, timezone };
+  }
+
+  private save(action: CreateAction, payload: CreateEventPayload, status: "COLLECTING" | "AWAITING_SELECTION" | "AWAITING_CONFIRMATION"): CreateAction {
+    const saved = this.pending.update(action, { actionType: "create", payload }, status);
+    if (saved.actionType !== "create") throw new Error("Unexpected draft type.");
+    return saved;
+  }
+}
+
+function notice(reason: Extract<CreateResponse, { type: "draft_notice" }>["reason"]): CreateResponse {
+  return { type: "draft_notice", reason };
+}
+
+function readVersion(text: string): number | undefined {
+  const value = /^版本\s*(\d+)$/i.exec(text.normalize("NFKC").trim());
+  const number = value && Number(value[1]);
+  return number && Number.isSafeInteger(number) ? number : undefined;
+}
+
+function readOrdinal(text: string): number | undefined {
+  const value = /^(?:第\s*)?([\d一二兩三四五六七八九十]+)\s*(?:個|项|項|段)?$/.exec(text.normalize("NFKC").trim());
+  const number = value && numeral(value[1]);
+  return number && Number.isSafeInteger(number) ? number : undefined;
+}

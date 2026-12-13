@@ -4,6 +4,7 @@ import type { PendingActionRepository } from "../storage/pending-action-reposito
 import { buildParserInput } from "./conversation-manager";
 import type { MessageInput, ParserOutput, ResponseContext } from "./types";
 import type { WorkflowManager } from "./workflow-manager";
+import type { PendingAction } from "../pending/types";
 
 export type HandleMessage = (message: MessageInput, notify: (content: string) => Promise<void>) => Promise<void>;
 
@@ -16,13 +17,15 @@ export function createMessageHandler(
 ): HandleMessage {
   return async (message, notify) => {
     let parsed: ParserOutput | undefined;
+    let active: PendingAction | undefined;
     try {
-      parsed = await parser.parse(buildParserInput(message, timezone, pending));
+      active = pending?.findActive(message.userId);
+      parsed = await parser.parse(buildParserInput(message, timezone, { findActive: () => active }));
     } catch {
       // Invalid or failed parsing never reaches the workflow.
     }
     const context: ResponseContext = parsed
-      ? await workflow.handleParsed(parsed, timezone)
+      ? await workflow.handleParsed(parsed, timezone, { message, active })
       : { type: "error", source: "parser" };
     await notify(await generator.generate(context));
   };

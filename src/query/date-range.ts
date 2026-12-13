@@ -42,7 +42,7 @@ export function resolveDateRange(input: ParserInput, phrase: string): TimeRange 
   }
 }
 
-function resolveDate(phrase: string, today: Temporal.PlainDate): Temporal.PlainDate | undefined {
+export function resolveDate(phrase: string, today: Temporal.PlainDate): Temporal.PlainDate | undefined {
   const days = relativeDays.get(phrase);
   if (days !== undefined) {
     return today.add({ days });

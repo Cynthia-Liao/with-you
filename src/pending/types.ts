@@ -21,6 +21,17 @@ export interface CreateEventPayload {
   preferredTimeRange?: TimeRange;
   candidateSlots?: TimeRange[];
   pendingClarification?: JsonObject;
+  localDate?: string;
+  timeHints?: CreateTimeHints;
+  conflictSearchRange?: TimeRange;
+}
+
+export interface CreateTimeHints {
+  startTime?: string;
+  endTime?: string;
+  preferredStart?: string;
+  preferredEnd?: string;
+  dayPeriod?: "上午" | "下午";
 }
 
 export interface DeleteEventPayload {

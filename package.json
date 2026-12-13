@@ -10,8 +10,9 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "start": "node --env-file-if-exists=.env dist/index.js",
-    "test": "npm run build && node test/discord-smoke.test.cjs && node test/calendar-read.test.cjs && node test/calendar-query.test.cjs && node test/pending-action.test.cjs",
+    "test": "npm run build && node test/discord-smoke.test.cjs && node test/calendar-read.test.cjs && node test/calendar-query.test.cjs && node test/pending-action.test.cjs && node test/create-event-draft.test.cjs",
     "test:pending": "npm run build && node test/pending-action.test.cjs",
+    "test:create-draft": "npm run build && node test/create-event-draft.test.cjs",
     "calendar:authorize": "node --env-file-if-exists=.env dist/calendar/cli.js authorize",
     "calendar:list": "node --env-file-if-exists=.env dist/calendar/cli.js list"
   },
