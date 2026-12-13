@@ -1,14 +1,19 @@
 import type { GoogleGenAI } from "@google/genai" with { "resolution-mode": "import" };
 import { setTimeout as delay } from "node:timers/promises";
 
+export interface LlmRequestOptions {
+  timeoutMs?: number;
+  retries?: number;
+}
+
 export class LlmClient {
   constructor(
     private readonly models: Pick<GoogleGenAI["models"], "generateContent">,
     private readonly timeoutMs = 12_000,
   ) {}
 
-  async generateJson(model: string, prompt: string, input: object, schema: object): Promise<unknown> {
-    const response = await this.request(model, prompt, input, schema);
+  async generateJson(model: string, prompt: string, input: object, schema: object, options?: LlmRequestOptions): Promise<unknown> {
+    const response = await this.request(model, prompt, input, schema, options);
     const usage = response.usageMetadata;
     if (usage) {
       console.info("Gemini token usage", {
@@ -24,9 +29,11 @@ export class LlmClient {
     }
   }
 
-  private async request(model: string, prompt: string, input: object, schema: object) {
+  private async request(model: string, prompt: string, input: object, schema: object, options?: LlmRequestOptions) {
+    const timeoutMs = options?.timeoutMs ?? this.timeoutMs;
+    const retries = options?.retries ?? 1;
     for (let attempt = 0; ; attempt++) {
-      const signal = AbortSignal.timeout(this.timeoutMs);
+      const signal = AbortSignal.timeout(timeoutMs);
       try {
         return await this.models.generateContent({
           model,
@@ -36,14 +43,15 @@ export class LlmClient {
             responseMimeType: "application/json",
             responseJsonSchema: schema,
             abortSignal: signal,
-            httpOptions: { timeout: this.timeoutMs, retryOptions: { attempts: 1 } },
+            ...(retries === 0 && { automaticContinuation: false }),
+            httpOptions: { timeout: timeoutMs, retryOptions: { attempts: 1 } },
           },
         });
       } catch (error) {
         const status = (error as { status?: number })?.status;
         const retryable = signal.aborted || status === 408 || status === 429 ||
           status === 500 || status === 502 || status === 503 || status === 504;
-        if (attempt > 0 || !retryable) {
+        if (attempt >= retries || !retryable) {
           throw new Error(signal.aborted ? "Gemini request timed out." : "Gemini request failed.");
         }
         await delay(250);

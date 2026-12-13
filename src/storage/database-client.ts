@@ -2,6 +2,7 @@ import { closeSync, mkdirSync, openSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
 import { activeStatuses, pendingStatuses, waitingStatuses } from "../pending/types";
+import { reminderStatuses, reminderTypes } from "../reminder/types";
 
 export const defaultDatabasePath = ".data/with-you.sqlite";
 export const activeCondition = statusCondition(activeStatuses);
@@ -49,6 +50,19 @@ export class DatabaseClient {
           ON pending_actions (user_id) WHERE ${activeCondition};
         CREATE INDEX IF NOT EXISTS pending_actions_waiting_expiry
           ON pending_actions (expires_at) WHERE ${waitingCondition};
+        CREATE TABLE IF NOT EXISTS reminders (
+          id TEXT PRIMARY KEY NOT NULL,
+          calendar_id TEXT NOT NULL,
+          event_id TEXT NOT NULL,
+          event_start_time TEXT NOT NULL,
+          reminder_type TEXT NOT NULL CHECK (reminder_type IN (${reminderTypes.map((type) => `'${type}'`).join(", ")})),
+          scheduled_at TEXT NOT NULL,
+          sent_at TEXT,
+          status TEXT NOT NULL CHECK (${statusCondition(reminderStatuses)}),
+          error_code TEXT,
+          UNIQUE (calendar_id, event_id, event_start_time, reminder_type),
+          CHECK ((status = 'SENT') = (sent_at IS NOT NULL))
+        ) STRICT;
       `));
     } catch {
       this.close();

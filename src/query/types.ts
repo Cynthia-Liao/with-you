@@ -1,5 +1,6 @@
 import type { CalendarEvent, TimeRange } from "../calendar/types";
 import type { ActiveStatus, PendingAction } from "../pending/types";
+import type { ReminderSyncResult, ReminderType } from "../reminder/types";
 import type { CreateIntent, DraftFields } from "./create-input";
 
 export interface MessageInput {
@@ -42,7 +43,7 @@ export type CreateResponse =
   | { type: "draft_notice"; reason: "invalid_selection" | "cancelled" | "blocked" | "other_channel" | "stale" | "inactive" | "confirmation_only" };
 
 export type ConfirmationResponse =
-  | { type: "event_created"; event: CalendarEvent; timezone: string }
+  | { type: "event_created"; event: CalendarEvent; timezone: string; reminders?: ReminderSyncResult }
   | { type: "event_write_failed"; authorization: boolean }
   | { type: "confirmation_notice"; reason: "invalid" | "already_completed" | "unknown" | "conflict" };
 
@@ -50,6 +51,7 @@ export type ResponseContext =
   | CreateResponse
   | ConfirmationResponse
   | { type: "query_result"; range: TimeRange; timezone: string; events: CalendarEvent[] }
+  | { type: "reminder"; title: string; startTime: string; reminderType: ReminderType; minutesUntilStart: number; timezone: string }
   | { type: "clarification"; reason: "date" | "intent" }
   | { type: "unsupported" }
   | { type: "error"; source: "parser" | "calendar" | "draft" };

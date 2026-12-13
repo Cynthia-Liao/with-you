@@ -1,10 +1,15 @@
 import { CalendarService } from "../calendar/calendar-service";
 import { readCalendarConfig } from "../calendar/config";
 import { createGoogleCalendarClient } from "../calendar/google-calendar-client";
+import type { ChannelNotifier } from "../discord/notification-service";
 import { LlmClient } from "../llm/client";
 import { LlmParser } from "../llm/parser";
 import { ResponseGenerator } from "../llm/response-generator";
+import { Scheduler } from "../reminder/scheduler";
+import { ReminderService } from "../reminder/service";
+import { ReminderSync } from "../reminder/sync";
 import type { PendingActionRepository } from "../storage/pending-action-repository";
+import type { ReminderRepository } from "../storage/reminder-repository";
 import type { PendingActionWorkflow } from "../pending/workflow";
 import { ConfirmationWorkflow } from "./confirmation-workflow";
 import { CreateEventWorkflow } from "./create-workflow";
@@ -24,6 +29,7 @@ interface PendingDependencies {
   repository: PendingActionRepository;
   workflow: PendingActionWorkflow;
   allowedUserId: string;
+  reminderRepository?: ReminderRepository;
 }
 
 export async function setupCalendarHandlers(apiKey: string | undefined, env: NodeJS.ProcessEnv, pending?: PendingDependencies) {
@@ -57,16 +63,30 @@ export async function setupCalendarHandlers(apiKey: string | undefined, env: Nod
     async checkConflict(range) { return (await getCalendar()).checkConflict(range); },
     async findAvailableSlots(range, duration) { return (await getCalendar()).findAvailableSlots(range, duration); },
   };
+  const generator = new ResponseGenerator(client, generatorModel);
+  const reminderRepository = pending?.reminderRepository;
+  const scheduler = reminderRepository && new Scheduler();
+  let notifyChannel: ChannelNotifier | undefined;
+  const reminderSync = reminderRepository && scheduler && new ReminderSync(reminderRepository, scheduler,
+    new ReminderService(reminderRepository, async (calendarId, eventId) => {
+      const current = await getCalendar();
+      if (current.calendarId !== calendarId) throw new Error("Reminder calendar unavailable.");
+      return current.getEvent(eventId);
+    }, generator, async (channelId, content, nonce) => {
+      if (!notifyChannel) throw new Error("Reminder notification unavailable.");
+      await notifyChannel(channelId, content, nonce);
+    }, timezone));
   const drafts = pending && new CreateEventWorkflow(calendarOperations, pending.workflow);
   const confirmation = pending && drafts &&
-    new ConfirmationWorkflow(pending.allowedUserId, pending.repository, pending.workflow, getCalendar, drafts);
+    new ConfirmationWorkflow(pending.allowedUserId, pending.repository, pending.workflow, getCalendar, drafts, reminderSync);
   const workflow = new WorkflowManager(calendarOperations, drafts, confirmation);
-  const generator = new ResponseGenerator(client, generatorModel);
   return {
     handleMessage: client && parserModel
       ? createMessageHandler(timezone, new LlmParser(client, parserModel), workflow, generator, pending?.repository)
       : undefined,
     handleInteraction: createInteractionHandler(timezone, workflow, generator),
+    connectReminders(notify: ChannelNotifier) { notifyChannel = notify; },
+    async closeReminders() { await scheduler?.close(); },
     async recover() { await confirmation?.recover(); },
   };
 }

@@ -3,6 +3,7 @@ import { startPendingExpiration } from "./pending/expiration";
 import { PendingActionWorkflow } from "./pending/workflow";
 import { DatabaseClient, defaultDatabasePath } from "./storage/database-client";
 import { PendingActionRepository } from "./storage/pending-action-repository";
+import { ReminderRepository } from "./storage/reminder-repository";
 
 async function main(): Promise<void> {
   const token = process.env.DISCORD_BOT_TOKEN?.trim();
@@ -24,7 +25,7 @@ async function main(): Promise<void> {
   try {
     database = new DatabaseClient(process.env.SQLITE_DATABASE_PATH?.trim() || defaultDatabasePath);
   } catch {
-    console.error("Cannot initialize Pending Action storage. Check SQLITE_DATABASE_PATH and file permissions.");
+    console.error("Cannot initialize SQLite storage. Check SQLITE_DATABASE_PATH and file permissions.");
     process.exitCode = 1;
     return;
   }
@@ -35,7 +36,9 @@ async function main(): Promise<void> {
   let handlers;
   try {
     const { setupCalendarHandlers } = await import("./query/setup.js");
-    handlers = await setupCalendarHandlers(apiKey, process.env, { repository: pending, workflow: pendingWorkflow, allowedUserId });
+    handlers = await setupCalendarHandlers(apiKey, process.env, {
+      repository: pending, workflow: pendingWorkflow, allowedUserId, reminderRepository: new ReminderRepository(database),
+    });
   } catch {
     database.close();
     console.error("Cannot initialize Calendar workflow. Check the Gemini model settings and APP_TIMEZONE.");
@@ -44,22 +47,29 @@ async function main(): Promise<void> {
   }
 
   let stopExpiration: (() => void) | undefined;
+  let recovery: Promise<void> | undefined;
   try {
     const disconnect = await startDiscordBot(token, allowedUserId, handlers.handleMessage, (notify) => {
+      handlers.connectReminders(notify);
       stopExpiration = startPendingExpiration(pendingWorkflow, notify);
-      void handlers.recover().catch(() => console.error("Calendar write recovery failed."));
+      recovery = handlers.recover().catch(() => console.error("Calendar write recovery failed."));
     }, handlers.handleInteraction);
-    const shutdown = () => {
+    let shuttingDown = false;
+    const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      stopExpiration?.();
+      await Promise.all([handlers.closeReminders(), recovery]);
+      await disconnect().catch(() => console.error("Discord disconnect failed."));
+      database.close();
       process.removeListener("SIGINT", shutdown);
       process.removeListener("SIGTERM", shutdown);
-      stopExpiration?.();
-      database.close();
-      void disconnect().catch(() => console.error("Discord disconnect failed."));
     };
     process.once("SIGINT", shutdown);
     process.once("SIGTERM", shutdown);
   } catch {
     stopExpiration?.();
+    await Promise.all([handlers.closeReminders(), recovery]);
     database.close();
     console.error("Discord login failed. Check the bot token, Message Content Intent, and connection.");
     process.exitCode = 1;

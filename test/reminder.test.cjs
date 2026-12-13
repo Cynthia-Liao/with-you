@@ -1,0 +1,354 @@
+const assert = require("node:assert/strict");
+const { mkdtempSync, rmSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
+const { test } = require("node:test");
+const { ChannelType } = require("discord.js");
+const { CalendarWriteError } = require("../dist/calendar/errors");
+const { createChannelNotifier } = require("../dist/discord/notification-service");
+const { LlmClient } = require("../dist/llm/client");
+const { ResponseGenerator } = require("../dist/llm/response-generator");
+const { PendingActionWorkflow } = require("../dist/pending/workflow");
+const { ConfirmationWorkflow } = require("../dist/query/confirmation-workflow");
+const { CreateEventWorkflow } = require("../dist/query/create-workflow");
+const { createInteractionHandler, createMessageHandler } = require("../dist/query/message-handler");
+const { WorkflowManager } = require("../dist/query/workflow-manager");
+const { Scheduler } = require("../dist/reminder/scheduler");
+const { ReminderService } = require("../dist/reminder/service");
+const { ReminderSync } = require("../dist/reminder/sync");
+const { DatabaseClient } = require("../dist/storage/database-client");
+const { PendingActionRepository } = require("../dist/storage/pending-action-repository");
+const { ReminderRepository } = require("../dist/storage/reminder-repository");
+
+const zone = "Asia/Taipei";
+const now = "2026-12-15T06:40:00.000Z";
+const before = "2026-12-15T06:50:00.000Z";
+const startTime = "2026-12-15T07:00:00.000Z";
+const endTime = "2026-12-15T08:00:00.000Z";
+const owner = { userId: "123456789012345678", channelId: "234567890123456789" };
+const event = {
+  calendarId: "test-calendar", eventId: "test-event", title: "讀 paper", startTime, endTime,
+  createdBy: "discord-scheduler", eventType: "event", channelId: owner.channelId, updatedAt: now,
+};
+
+function fakeTime(initial = now) {
+  let current = typeof initial === "string" ? Date.parse(initial) : initial;
+  const entries = new Map();
+  return {
+    clock: () => current,
+    count: () => entries.size,
+    driver: {
+      setTimeout(callback, delay) {
+        const key = {};
+        entries.set(key, { callback, due: current + delay });
+        return key;
+      },
+      clearTimeout(key) { entries.delete(key); },
+    },
+    async advanceTo(target) {
+      current = typeof target === "string" ? Date.parse(target) : target;
+      for (const [key, { callback, due }] of [...entries]) {
+        if (due > current) continue;
+        entries.delete(key);
+        callback();
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+  };
+}
+
+function fixture(t, options = {}) {
+  const time = fakeTime(options.initial);
+  const db = new DatabaseClient(options.path ?? ":memory:");
+  const repo = new ReminderRepository(db);
+  const scheduler = new Scheduler(time.clock, time.driver);
+  t.after(async () => { await scheduler.close(); db.close(); });
+  const load = t.mock.fn(options.load ?? (async () => event));
+  const send = t.mock.fn(options.send ?? (async () => {}));
+  const fetch = t.mock.fn(options.fetch ?? (async () => ({ type: ChannelType.GuildText, send })));
+  const generator = new ResponseGenerator(options.llm, "mock");
+  const service = new ReminderService(repo, load, generator, createChannelNotifier({ channels: { fetch } }), zone, time.clock);
+  const sync = new ReminderSync(repo, scheduler, service);
+  const records = () => db.all("SELECT * FROM reminders ORDER BY scheduled_at");
+  return { db, repo, scheduler, generator, time, load, send, fetch, service, sync, records };
+}
+
+test("兩筆提醒持久化，無需訊息即在指定時間向來源頻道發送，並重新讀取事件", async (t) => {
+  const generateJson = t.mock.fn(async (_model, _prompt, _input, schema) => ({ opening: schema.properties.opening.enum[1] }));
+  const app = fixture(t, { llm: { generateJson }, load: async () => ({ ...event, title: "新版 paper" }) });
+  const result = app.sync.syncEvent(event);
+  assert.deepEqual(result.records.map(({ status }) => status), ["SCHEDULED", "SCHEDULED"]);
+  assert.deepEqual(app.records().map(({ status, scheduled_at }) => [status, scheduled_at]), [["PENDING", before], ["PENDING", startTime]]);
+  await app.time.advanceTo(Date.parse(before) - 1);
+  assert.equal(app.send.mock.callCount(), 0);
+  await app.time.advanceTo(Date.parse(before) + 2_500);
+  await app.time.advanceTo(startTime);
+  assert.deepEqual(app.send.mock.calls.map(({ arguments: [part] }) => part.enforceNonce), [true, true]);
+  assert.equal(new Set(app.send.mock.calls.map(({ arguments: [part] }) => part.nonce)).size, 2);
+  assert.deepEqual(app.load.mock.calls.map((call) => call.arguments), [[event.calendarId, event.eventId], [event.calendarId, event.eventId]]);
+  assert.deepEqual(app.fetch.mock.calls.map((call) => call.arguments), [[event.channelId], [event.channelId]]);
+  const [first, second] = app.send.mock.calls.map(({ arguments: [part] }) => part.content);
+  assert.match(first, /10 分鐘.*新版 paper.*15:00.*留點時間/);
+  assert.match(second, /已到.*新版 paper.*15:00.*第一步/);
+  const request = generateJson.mock.calls[0].arguments;
+  assert.deepEqual(request[2], { reminderType: "BEFORE_START", minutesUntilStart: 10 });
+  assert.deepEqual(request[4], { timeoutMs: 3000, retries: 0 });
+  assert.deepEqual(app.records().map(({ status, sent_at }) => [status, sent_at]),
+    [["SENT", "2026-12-15T06:50:02.500Z"], ["SENT", startTime]]);
+});
+
+test("只註冊未到期提醒，排除手動、全天、無效時間及無效頻道事件", (t) => {
+  const app = fixture(t, { initial: "2026-12-15T06:55:00.000Z" });
+  for (const changes of [{ createdBy: null }, { channelId: "invalid" }, { channelId: null },
+    { startTime: "2026-12-15", endTime: "2026-12-16" }, { endTime: event.startTime }]) {
+    assert.deepEqual(app.sync.syncEvent({ ...event, ...changes }).records, []);
+  }
+  assert.equal(app.time.count(), 0);
+  assert.equal(app.records().length, 0);
+  assert.deepEqual(app.sync.syncEvent(event).records.map(({ status }) => status), ["SKIPPED_PAST", "SCHEDULED"]);
+  assert.deepEqual(app.records().map(({ reminder_type }) => reminder_type), ["AT_START"]);
+});
+
+test("事件開始後或結束後不補註冊", async (t) => {
+  const app = fixture(t, { initial: Date.parse(startTime) + 1 });
+  for (const time of [Date.parse(startTime) + 1, Date.parse(endTime) + 1]) {
+    await app.time.advanceTo(time);
+    assert.deepEqual(app.sync.syncEvent(event).records.map(({ status }) => status), ["SKIPPED_PAST", "SKIPPED_PAST"]);
+    assert.equal(app.records().length, 0);
+    assert.equal(app.time.count(), 0);
+  }
+});
+
+test("同一絕對時間跨 ISO 表示法去重，紀錄跨連線持久化而 timer 不會自動恢復", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "with-you-reminder-"));
+  const path = join(directory, "test.sqlite");
+  const app = fixture(t, { path });
+  const initial = app.sync.syncEvent(event).records;
+  const same = { ...event, startTime: "2026-12-15T15:00:00+08:00", endTime: "2026-12-15T16:00:00+08:00" };
+  assert.deepEqual(app.sync.syncEvent(same).records, initial);
+  assert.equal(app.time.count(), 2);
+  await app.scheduler.close();
+  assert.equal(app.time.count(), 0);
+  app.db.close();
+
+  const reopened = fixture(t, { path });
+  t.after(async () => { await reopened.scheduler.close(); reopened.db.close(); rmSync(directory, { recursive: true, force: true }); });
+  const [job] = reopened.service.plan(same).map(({ job }) => job);
+  assert.equal(reopened.repo.findByKey({ ...job, eventStartTime: same.startTime }).id, initial[0].recordId);
+  assert.equal(reopened.records().length, 2);
+  assert.equal(reopened.time.count(), 0);
+  assert.deepEqual(reopened.sync.syncEvent(same).records, initial);
+  assert.equal(reopened.time.count(), 2);
+});
+
+test("兩個並行觸發只發送一次，Discord 成功回應前維持 SENDING", async (t) => {
+  let acknowledge;
+  const waiting = new Promise((resolve) => { acknowledge = resolve; });
+  const app = fixture(t, { send: async () => waiting });
+  const [{ job }] = app.service.plan(event);
+  app.repo.savePending(job, job.scheduledAt);
+  await app.time.advanceTo(before);
+  const first = app.service.execute(job);
+  await app.service.execute(job);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.repo.findByKey(job).status, "SENDING");
+  assert.equal(app.repo.findByKey(job).sentAt, null);
+  assert.equal(app.send.mock.callCount(), 1);
+  acknowledge();
+  await first;
+  await app.service.execute(job);
+  assert.equal(app.send.mock.callCount(), 1);
+  assert.equal(app.repo.findByKey(job).status, "SENT");
+  assert.equal(app.sync.syncEvent(event).records[0].status, "ALREADY_HANDLED");
+  assert.equal(app.time.count(), 1);
+});
+
+for (const [name, options, status, errorCode] of [
+  ["事件刪除", { load: async () => null }, "CANCELLED", "EVENT_NOT_FOUND"],
+  ["開始時間改變", { load: async () => ({ ...event, startTime: "2026-12-15T07:01:00Z" }) }, "CANCELLED", "EVENT_CHANGED"],
+  ["來源頻道被改動", { load: async () => ({ ...event, channelId: "345678901234567890" }) }, "CANCELLED", "CHANNEL_CHANGED"],
+  ["Bot 標記移除", { load: async () => ({ ...event, createdBy: null }) }, "CANCELLED", "EVENT_INELIGIBLE"],
+  ["Calendar 查詢失敗", { load: async () => { throw new Error("mock"); } }, "FAILED", "CALENDAR_LOOKUP_FAILED"],
+  ["Discord 頻道不存在", { fetch: async () => null }, "FAILED", "CHANNEL_UNAVAILABLE"],
+  ["Discord 拒絕存取", { fetch: async () => { throw { status: 403 }; } }, "FAILED", "CHANNEL_FORBIDDEN"],
+  ["Discord 發送結果不明", { send: async () => { throw new Error("connection reset"); } }, "FAILED", "DISCORD_DELIVERY_UNKNOWN"],
+]) {
+  test(name + "時保存適當狀態且不重送", async (t) => {
+    const app = fixture(t, options);
+    app.sync.syncEvent(event);
+    await app.time.advanceTo(before);
+    const [{ job }] = app.service.plan(event);
+    const record = app.repo.findByKey(job);
+    assert.deepEqual([record.status, record.errorCode, record.sentAt], [status, errorCode, null]);
+    await app.service.execute(job);
+    assert.equal(app.send.mock.callCount(), options.send ? 1 : 0);
+  });
+}
+
+test("timer 過度延遲時保留取消紀錄且不補發；長排程不會在 Node 上限時提前執行", async (t) => {
+  const app = fixture(t);
+  app.sync.syncEvent(event);
+  await app.time.advanceTo(Date.parse(before) + 60_001);
+  assert.equal(app.records()[0].error_code, "MISSED_DEADLINE");
+  assert.equal(app.load.mock.callCount(), 0);
+  const time = fakeTime(0);
+  const scheduler = new Scheduler(time.clock, time.driver);
+  const run = t.mock.fn(async () => {});
+  const limit = 2_147_483_647;
+  assert.equal(scheduler.schedule("long", limit + 5, run), true);
+  assert.equal(scheduler.schedule("long", 0, run), false);
+  scheduler.schedule("cancel", limit, run);
+  assert.equal(scheduler.cancel("cancel"), true);
+  await time.advanceTo(limit);
+  assert.equal(run.mock.callCount(), 0);
+  await time.advanceTo(limit + 5);
+  assert.equal(run.mock.callCount(), 1);
+  scheduler.schedule("closing", limit + 10, run);
+  await scheduler.close();
+  assert.equal(time.count(), 0);
+});
+
+test("關閉 Scheduler 會等待已開始的工作，並移除後續 timer", async () => {
+  const time = fakeTime(0);
+  const scheduler = new Scheduler(time.clock, time.driver);
+  let finish;
+  const waiting = new Promise((resolve) => { finish = resolve; });
+  scheduler.schedule("running", 1, () => waiting);
+  scheduler.schedule("future", 2, async () => assert.fail("未取消未來工作"));
+  await time.advanceTo(1);
+  let closed = false;
+  const closing = scheduler.close().then(() => { closed = true; });
+  assert.equal(time.count(), 0);
+  await Promise.resolve();
+  assert.equal(closed, false);
+  finish();
+  await closing;
+  assert.equal(closed, true);
+});
+
+test("Gemini 失敗或輸出越界仍發出固定模板，實際 Gemini client 使用單次請求及短逾時", async (t) => {
+  const models = { generateContent: t.mock.fn(async () => { throw { status: 503 }; }) };
+  const failed = fixture(t, { llm: new LlmClient(models) });
+  failed.sync.syncEvent(event);
+  await failed.time.advanceTo(before);
+  assert.match(failed.send.mock.calls[0].arguments[0].content, /讀 paper.*15:00.*準備一下/);
+  assert.equal(models.generateContent.mock.callCount(), 1);
+  const { config } = models.generateContent.mock.calls[0].arguments[0];
+  assert.deepEqual(config.httpOptions, { timeout: 3000, retryOptions: { attempts: 1 } });
+  assert.equal(config.automaticContinuation, false);
+  assert.ok(config.abortSignal instanceof AbortSignal);
+
+  const invalid = fixture(t, { llm: { generateJson: async () => ({ opening: "已完成，五分鐘後會再提醒你。" }) } });
+  invalid.sync.syncEvent(event);
+  await invalid.time.advanceTo(startTime);
+  assert.match(invalid.send.mock.calls[0].arguments[0].content, /讀 paper.*15:00.*可以開始/);
+  assert.doesNotMatch(invalid.send.mock.calls[0].arguments[0].content, /已完成|再提醒/);
+});
+
+test("Gemini 請求逾時只嘗試一次，提醒仍照常發送", async (t) => {
+  const timeout = t.mock.method(AbortSignal, "timeout", () => AbortSignal.abort());
+  const models = { generateContent: t.mock.fn(async ({ config }) => config.abortSignal.throwIfAborted()) };
+  const app = fixture(t, { llm: new LlmClient(models) });
+  app.sync.syncEvent(event);
+  await app.time.advanceTo(before);
+  assert.deepEqual(timeout.mock.calls.map((call) => call.arguments), [[3000]]);
+  assert.equal(models.generateContent.mock.callCount(), 1);
+  assert.match(app.send.mock.calls[0].arguments[0].content, /讀 paper.*準備一下/);
+  assert.equal(app.records()[0].status, "SENT");
+});
+
+function confirmationFixture(t, { failRegistration = false, writeError } = {}) {
+  const app = fixture(t);
+  const repository = new PendingActionRepository(app.db);
+  const pending = new PendingActionWorkflow(repository, () => new Date(app.time.clock()));
+  const stored = new Map();
+  const createEvent = t.mock.fn(async (input) => {
+    if (writeError) throw writeError;
+    const created = { ...event, ...input };
+    stored.set(created.eventId, created);
+    return created;
+  });
+  const calendar = {
+    calendarId: event.calendarId, createEvent,
+    checkConflict: async () => [],
+    getEvent: async (id) => stored.get(id) ?? null,
+  };
+  const scheduler = { schedule(key, at, run) {
+    if (failRegistration && at === Date.parse(before)) throw new Error("cannot arm test timer");
+    return app.scheduler.schedule(key, at, run);
+  } };
+  const sync = new ReminderSync(app.repo, scheduler, app.service);
+  const drafts = new CreateEventWorkflow(calendar, pending);
+  const confirmation = new ConfirmationWorkflow(owner.userId, repository, pending, async () => calendar, drafts, sync);
+  const workflow = new WorkflowManager(calendar, drafts, confirmation);
+  const action = pending.create(owner, { actionType: "create", payload: {} });
+  const payload = { title: event.title, startTime, endTime };
+  const ready = pending.update(action, { actionType: "create", payload }, "AWAITING_CONFIRMATION");
+  const button = { ...owner, version: ready.version, actionId: ready.id, operation: "confirm" };
+  return { ...app, repository, pending, ready, workflow, confirmation, button, stored, createEvent };
+}
+
+for (const entry of ["自然語言", "Discord 按鈕"]) {
+  test(entry + "確認共用 Calendar 寫入及提醒註冊", async (t) => {
+    const app = confirmationFixture(t);
+    const parse = t.mock.fn(async () => ({ intent: "confirm_draft", relationship: "current", dateText: "", fields: {} }));
+    const reply = t.mock.fn(async () => {});
+    if (entry === "自然語言") {
+      const handle = createMessageHandler(zone, { parse }, app.workflow, app.generator, app.repository);
+      await handle({ ...owner, receivedAt: now, messageId: "test", text: "就這個吧" }, reply);
+    } else {
+      const handle = createInteractionHandler(zone, app.workflow, app.generator);
+      await handle(app.button, reply);
+    }
+    assert.equal(app.createEvent.mock.callCount(), 1);
+    assert.equal(parse.mock.callCount(), entry === "自然語言" ? 1 : 0);
+    assert.match(reply.mock.calls[0].arguments[0], /已新增行程.*\n.*\n已安排開始前十分鐘及開始當下的提醒/);
+    const action = app.repository.get(app.ready.id);
+    assert.equal(action.status, "COMPLETED");
+    assert.equal(action.executionResult.outcome, "created");
+    assert.deepEqual(app.records().map((record) => record.event_id), [action.executionResult.eventId, action.executionResult.eventId]);
+    assert.equal(app.time.count(), 2);
+  });
+}
+
+test("其中一筆提醒無法註冊時保留 Calendar 事件與個別結果，重複確認不再寫入", async (t) => {
+  const app = confirmationFixture(t, { failRegistration: true });
+  const result = await app.workflow.handleButton(app.button, zone);
+  const action = app.repository.get(app.ready.id);
+  assert.equal(result.type, "event_created");
+  assert.equal(action.status, "PARTIALLY_COMPLETED");
+  assert.equal(action.executionResult.outcome, "created");
+  assert.equal(app.stored.has(action.executionResult.eventId), true);
+  assert.deepEqual(result.reminders, action.executionResult.reminders);
+  assert.deepEqual(result.reminders.records.map(({ status }) => status), ["FAILED", "SCHEDULED"]);
+  assert.deepEqual(app.records().map(({ error_code }) => error_code), ["SCHEDULER_REGISTRATION_FAILED", null]);
+  assert.match(await app.generator.generate(result), /已安排開始當下的提醒。\n提醒尚未完整建立/);
+  assert.equal(app.time.count(), 1);
+  assert.equal((await app.workflow.handleButton(app.button, zone)).reason, "already_completed");
+  assert.equal(app.createEvent.mock.callCount(), 1);
+});
+
+test("Calendar 寫入失敗時沒有提醒，且不註冊 timer", async (t) => {
+  const app = confirmationFixture(t, { writeError: new CalendarWriteError("WRITE_REJECTED") });
+  assert.equal((await app.workflow.handleButton(app.button, zone)).type, "event_write_failed");
+  assert.equal(app.repository.get(app.ready.id).status, "FAILED");
+  assert.equal(app.records().length, 0);
+  assert.equal(app.time.count(), 0);
+});
+
+test("T06 啟動查證仍保留已建立的事件，T07 不在啟動時重建提醒", async (t) => {
+  const app = confirmationFixture(t);
+  const eventId = app.ready.id.replaceAll("-", "");
+  const result = { eventId, calendarId: event.calendarId };
+  const executing = app.pending.beginExecution(app.ready, { ...result, phase: "prepared" });
+  app.pending.recordExecution(executing, { ...result, phase: "dispatched" });
+  app.stored.set(eventId, { ...event, eventId });
+  await app.confirmation.recover();
+  const action = app.repository.get(app.ready.id);
+  assert.equal(action.status, "PARTIALLY_COMPLETED");
+  assert.equal(action.executionResult.outcome, "created");
+  assert.equal(action.executionResult.reminders.errorCode, "STARTUP_RECOVERY_DEFERRED");
+  assert.equal(app.createEvent.mock.callCount(), 0);
+  assert.equal(app.records().length, 0);
+  assert.equal(app.time.count(), 0);
+});

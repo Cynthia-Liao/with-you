@@ -2,15 +2,34 @@ import { ChannelType, type Client, type TextChannel } from "discord.js";
 import type { ConfirmationControls } from "../query/types";
 import { confirmationButtons } from "./confirmation-buttons";
 
-export type ChannelNotifier = (channelId: string, content: string) => Promise<void>;
+export type ChannelNotifier = (channelId: string, content: string, nonce?: string) => Promise<void>;
+
+export class ChannelNotificationError extends Error {
+  constructor(readonly code: "CHANNEL_UNAVAILABLE" | "CHANNEL_FORBIDDEN" | "DISCORD_SEND_FAILED" | "DISCORD_DELIVERY_UNKNOWN") {
+    super(`Discord channel notification: ${code}.`);
+  }
+}
 
 export function createChannelNotifier(client: Pick<Client, "channels">): ChannelNotifier {
-  return async (channelId, content) => {
-    const channel = await client.channels.fetch(channelId);
-    if (channel?.type !== ChannelType.GuildText) {
-      throw new Error("Discord notification requires an accessible text channel.");
+  return async (channelId, content, nonce) => {
+    try {
+      const channel = await client.channels.fetch(channelId);
+      if (channel?.type !== ChannelType.GuildText) throw new ChannelNotificationError("CHANNEL_UNAVAILABLE");
+      if (nonce) {
+        await channel.send({ content, allowedMentions: { parse: [] }, nonce, enforceNonce: true });
+      } else {
+        await sendToChannel(channel, content);
+      }
+    } catch (error) {
+      if (error instanceof ChannelNotificationError) throw error;
+      const status = (error as { status?: number })?.status;
+      if (status === 404) throw new ChannelNotificationError("CHANNEL_UNAVAILABLE");
+      if (status === 403) throw new ChannelNotificationError("CHANNEL_FORBIDDEN");
+      if (status && status >= 400 && status < 500 && status !== 408) {
+        throw new ChannelNotificationError("DISCORD_SEND_FAILED");
+      }
+      throw new ChannelNotificationError("DISCORD_DELIVERY_UNKNOWN");
     }
-    await sendToChannel(channel, content);
   };
 }
 
