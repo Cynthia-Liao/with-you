@@ -1,6 +1,6 @@
 import type { CalendarService } from "../calendar/calendar-service";
 import { clockOptions, localDate, numeral, windowFor } from "../calendar/scheduling-policy";
-import { contains, eventEnd } from "../calendar/time";
+import { contains, durationMinutes as minutesBetween, eventEnd } from "../calendar/time";
 import type { TimeRange } from "../calendar/types";
 import { isDeepStrictEqual } from "node:util";
 import type { CreateEventPayload, PendingAction } from "../pending/types";
@@ -39,17 +39,20 @@ export class CreateEventWorkflow {
 
   private async handleTurn(command: CreateCommand, timezone: string, { message, active }: DraftTurn): Promise<ResponseContext> {
     if (command.intent === "new_operation") {
-      return active ? notice("blocked") : { type: "unsupported" };
+      return active ? notice(active.channelId === message.channelId ? "blocked" : "other_channel") : { type: "unsupported" };
     }
     if (command.intent === "create_event") {
-      if (active) return notice("blocked");
+      if (active) return notice(active.channelId === message.channelId ? "blocked" : "other_channel");
       const { payload, question } = editDraft({}, command.fields, command.dateText, message.receivedAt, timezone);
       const saved = this.pending.create(message, { actionType: "create", payload });
       if (saved.actionType !== "create") throw new Error("Unexpected draft type.");
       return question ? { type: "draft_clarification", question } : this.evaluate(saved, timezone);
     }
     if (!active) return notice("inactive");
-    if (active.userId !== message.userId || active.channelId !== message.channelId || active.actionType !== "create") {
+    if (active.channelId !== message.channelId) {
+      return notice("other_channel");
+    }
+    if (active.userId !== message.userId || active.actionType !== "create") {
       return notice("blocked");
     }
     const saved = this.pending.getWaiting(active);
@@ -80,6 +83,15 @@ export class CreateEventWorkflow {
       return { type: "draft_clarification", question: "請提供要補充的資料，或說明要修改哪個欄位。" };
     }
     return this.evaluate(current, timezone);
+  }
+
+  async refreshAfterConflict(action: CreateAction, range: TimeRange, timezone: string): Promise<ResponseContext> {
+    // Invalidate the displayed confirmation before the next asynchronous request.
+    const current = this.invalidate(action, { ...action.payload });
+    const search = action.payload.preferredTimeRange ?? windowFor(localDate(range.start, timezone), timezone, "conflict");
+    if (!search) return { type: "confirmation_notice", reason: "conflict" };
+    const response = await this.findSlots(current, search, minutesBetween(range), timezone, range);
+    return response.type === "error" ? { type: "confirmation_notice", reason: "conflict" } : response;
   }
 
   private async selectSlot(
@@ -143,7 +155,7 @@ export class CreateEventWorkflow {
       }
       if (!busy.length) {
         const current = this.save(action, payload, "AWAITING_CONFIRMATION");
-        return { type: "draft_ready", title, range, version: current.version, timezone };
+        return { type: "draft_ready", title, range, actionId: current.id, version: current.version, timezone };
       }
       const search = preferredTimeRange ?? windowFor(localDate(startTime, timezone), timezone, "conflict");
       if (search && durationMinutes) return this.findSlots(action, search, durationMinutes, timezone, range);
@@ -193,7 +205,7 @@ function notice(reason: Extract<CreateResponse, { type: "draft_notice" }>["reaso
   return { type: "draft_notice", reason };
 }
 
-function readVersion(text: string): number | undefined {
+export function readVersion(text: string): number | undefined {
   const value = /^版本\s*(\d+)$/i.exec(text.normalize("NFKC").trim());
   const number = value && Number(value[1]);
   return number && Number.isSafeInteger(number) ? number : undefined;

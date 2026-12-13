@@ -36,8 +36,16 @@ export class LlmParser {
       }
       return { intent: intent as CreateIntent, relationship: intent === "create_event" || intent === "new_operation" ? "new" : "current", dateText, fields };
     }
-    if ("fields" in result && Object.keys(validateDraftFields(result.fields, input.currentMessage)).length) {
-      throw new Error("Unexpected Calendar draft fields.");
+    if ("fields" in result) {
+      const fields = validateDraftFields(result.fields, input.currentMessage);
+      // A title-only create request is incomplete, but it is still a create draft.
+      if (intent === "needs_clarification" && dateText === "" && fields.title && Object.keys(fields).length === 1 &&
+          /^(?:(?:請)?(?:幫我|替我)|我(?:想要?|要))?\s*(?:安排|新增|建立|排入)/.test(input.currentMessage.trim())) {
+        return { intent: "create_event", relationship: "new", dateText, fields };
+      }
+      if (Object.keys(fields).length) {
+        throw new Error("Unexpected Calendar draft fields.");
+      }
     }
     if (intent === "query_events" && dateText.trim()) {
       const range = resolveDateRange(input, dateText.trim());

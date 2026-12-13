@@ -14,3 +14,13 @@ export interface CalendarEvent {
   channelId: string | null;
   updatedAt: string;
 }
+
+export interface CreateEventInput {
+  eventId: string;
+  title: string;
+  startTime: string;
+  endTime: string;
+  channelId: string;
+}
+
+export const eventSource = { createdBy: "discord-scheduler", eventType: "event" } as const;

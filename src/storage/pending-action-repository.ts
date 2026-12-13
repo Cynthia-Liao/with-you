@@ -22,6 +22,12 @@ export class PendingActionRepository {
     ).map(toPendingAction);
   }
 
+  findExecutingCreates(): PendingAction[] {
+    return this.database.all(
+      "SELECT * FROM pending_actions WHERE action_type = 'create' AND status = 'EXECUTING' ORDER BY updated_at, id",
+    ).map(toPendingAction);
+  }
+
   // Insert when no version is supplied. On update, compare and advance the stored version atomically.
   save(action: PendingAction, expectedVersion?: number): boolean {
     const payload = JSON.stringify(action.payload);
