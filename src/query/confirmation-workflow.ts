@@ -95,7 +95,7 @@ export class ConfirmationWorkflow {
           const calendar = await this.getCalendar();
           if (execution.calendarId !== calendar.calendarId) continue;
           const event = await this.verify(calendar, input);
-          if (event) this.finishSuccess(action, event, this.reminders ? reminderFailure("STARTUP_RECOVERY_DEFERRED") : undefined);
+          if (event) this.finishSuccess(action, event, this.syncReminders(event));
         }
       } catch {
         // A failed check or concurrent version change leaves the durable state authoritative.
@@ -123,20 +123,21 @@ export class ConfirmationWorkflow {
       event = await this.verify(calendar, input);
     }
     if (!event) return notice("unknown");
-    let reminders: ReminderSyncResult | undefined;
-    if (this.reminders) {
-      try {
-        reminders = this.reminders.syncEvent(event);
-      } catch {
-        reminders = reminderFailure("REMINDER_REGISTRATION_FAILED");
-      }
-    }
+    const reminders = this.syncReminders(event);
     try {
       this.finishSuccess(action, event, reminders);
     } catch {
       return notice("unknown");
     }
     return { type: "event_created", event, timezone, ...(reminders && { reminders }) };
+  }
+
+  private syncReminders(event: CalendarEvent): ReminderSyncResult | undefined {
+    try {
+      return this.reminders?.syncEvent(event);
+    } catch {
+      return { outcome: "PARTIAL", records: [], errorCode: "REMINDER_REGISTRATION_FAILED" };
+    }
   }
 
   private async verify(calendar: WriteCalendar, input: CreateEventInput): Promise<CalendarEvent | null> {
@@ -153,10 +154,6 @@ export class ConfirmationWorkflow {
       eventId: event.eventId, calendarId: event.calendarId, outcome: "created", ...(reminders && { reminders }),
     });
   }
-}
-
-function reminderFailure(errorCode: string): ReminderSyncResult {
-  return { outcome: "PARTIAL", records: [], errorCode };
 }
 
 function ownsCreate(action: PendingAction | undefined, command: ButtonCommand): action is CreateAction {

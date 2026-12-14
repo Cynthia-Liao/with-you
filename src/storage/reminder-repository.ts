@@ -15,6 +15,13 @@ export class ReminderRepository {
     return row && toRecord(row);
   }
 
+  findPending(calendarId: string, eventId?: string): ReminderRecord[] {
+    const query = "SELECT * FROM reminders WHERE calendar_id = ? AND status = 'PENDING'";
+    const rows = eventId === undefined ? this.database.all(query, calendarId)
+      : this.database.all(query + " AND event_id = ?", calendarId, eventId);
+    return rows.map(toRecord);
+  }
+
   savePending(key: ReminderKey, scheduledAt: string): ReminderRecord {
     this.database.run(`
       INSERT INTO reminders (id, calendar_id, event_id, event_start_time, reminder_type, scheduled_at, status)
@@ -33,6 +40,20 @@ export class ReminderRepository {
   claim(id: string): boolean {
     return this.database.run(`
       UPDATE reminders SET status = 'SENDING', error_code = NULL WHERE id = ? AND status = 'PENDING'
+    `, id) === 1;
+  }
+
+  cancelPending(id: string, errorCode: string): boolean {
+    return this.database.run(`
+      UPDATE reminders SET status = 'CANCELLED', error_code = ? WHERE id = ? AND status = 'PENDING'
+    `, errorCode, id) === 1;
+  }
+
+  reopenIfInvalidated(id: string): boolean {
+    return this.database.run(`
+      UPDATE reminders SET status = 'PENDING', error_code = NULL
+      WHERE id = ? AND status = 'CANCELLED'
+        AND error_code IN ('EVENT_CHANGED', 'EVENT_NOT_FOUND', 'EVENT_INELIGIBLE', 'CHANNEL_CHANGED')
     `, id) === 1;
   }
 

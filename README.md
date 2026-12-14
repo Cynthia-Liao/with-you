@@ -199,7 +199,7 @@ npm test
 - 提醒註冊時先寫 SQLite。唯一鍵為日曆 ID、事件 ID、UTC 正規化開始時間及類型。排程 timer 存在 Bot 記憶體，關閉時會取消等待中的 timer。
 - 同一筆提醒須先以 SQLite 原子更新從 `PENDING` 取得 `SENDING`，再查證 Google Calendar 的事件、來源與時間。timer 最多容許 60 秒的執行延遲。Gemini 只有一次、三秒的請求額度。行程名稱與開始時間由程式填入，模型失敗時仍使用固定模板。
 - Discord 回應成功才寫入 `SENT` 和 `sent_at`。發送結果不明會保留錯誤碼，不由應用程式補送。Discord 的短期 nonce 去重可降低傳輸重複風險。若 Discord 成功後、本地寫入前程序中斷，紀錄可能留在 `SENDING`，跨系統送達沒有 exactly-once 保證。[Discord Create Message](https://docs.discord.com/developers/resources/message#create-message)
-- Calendar 已寫入而提醒註冊不完整時，操作標記為 `PARTIALLY_COMPLETED`，保存事件 ID 及每筆提醒的註冊結果。Bot 重啟後仍會查證 T06 的 Calendar 寫入，但本階段不從 SQLite 恢復提醒 timer。事件改期時會跳過舊提醒，新的時間需要後續同步功能。
+- Calendar 已寫入而提醒註冊不完整時，操作標記為 `PARTIALLY_COMPLETED`，保存事件 ID 及每筆提醒的註冊結果。啟動恢復與外部行程變更的行為見 T08。
 
 ```sh
 npm run test:reminder
@@ -208,3 +208,25 @@ npm test
 ```
 
 本地測試使用假時鐘、獨立 SQLite 及模擬的 Discord、Gemini 和 Calendar。
+
+## T08 提醒同步與恢復
+
+Bot 在 Discord 就緒後查證 T06 留下的 `EXECUTING` 操作，確認事件已寫入時直接同步該事件的提醒。啟動時也會同步日曆，之後依 `APP_TIMEZONE` 每天同步一次。設定集中在 `src/reminder/sync-policy.ts`。
+
+| 環境變數 | 預設 | 用途 |
+| --- | --- | --- |
+| `REMINDER_SYNC_TIME` | `04:00` | 每日同步的本地時間，格式為 24 小時制 `HH:mm` |
+| `REMINDER_SYNC_DAYS` | `7` | 自同步當下起向未來查詢的本地日數，使用正整數 |
+
+同步等所有 Calendar 分頁成功後才依事件資訊更動排程。清單外的待處理事件以原 ID 查證，所以移出範圍的有效事件仍可保留或重建排程。事件刪除、失去有效標記或改期時，取消舊的未發送提醒，保留已發送歷史。改期會為新開始時間重建仍有效的提醒。發送前會再次查詢 Google Calendar，以最新名稱及 private extended properties 的 `channelId` 為準。[Google Calendar 分頁](https://developers.google.com/workspace/calendar/api/guides/pagination)
+
+SQLite 中尚未到期的 `PENDING` 有效紀錄會重新註冊缺少的記憶體 timer。已錯過且沒有有效 timer 的紀錄會標成 `CANCELLED`／`MISSED_DEADLINE`。執行中的 timer 仍保留 T07 的 60 秒容許延遲。若 Calendar 查詢失敗，保持仍有效的提醒，暫時性啟動錯誤在 30 秒後重試一次。Calendar 寫入後遇到暫時性註冊錯誤時，只重試該筆提醒一次。當時的部分成功結果保留供追查，後續同步可補建提醒。
+
+已知送達及結果不明的紀錄都不補送。保留 `SENDING` 可避免在 Discord 已收件、本地尚未寫入時重複通知，代價是未送達的提醒也可能漏發。若外部改期早於下一次同步或舊提醒的發送前查證，可能無法在新時間準時提醒。超出同步範圍的新事件仍由 Bot 即時註冊。若沒有留下待處理紀錄，需等事件進入同步範圍才會由批次同步發現。
+
+### 真實 Discord 與 Google Calendar 驗收
+
+1. 使用私人 Discord 頻道、專用測試日曆與獨立的 `SQLITE_DATABASE_PATH`，沿用 T06 授權。執行 `npm run build`、`npm start`。透過 Bot 確認新增距現在至少 15 分鐘的 `[T08 TEST A]`。確認此步會建立 Calendar 事件並在原頻道發送提醒。
+2. 在第一次提醒前關閉並重啟 Bot，確認兩個提醒各只發一次。另建 `[T08 TEST B]`，讓 Bot 在開始前十分鐘的提醒時間離線，於開始前重啟。核對只發開始提醒，SQLite 中已錯過的提醒是 `CANCELLED`／`MISSED_DEADLINE`。
+3. 在 Google Calendar 網頁修改另一筆測試事件的名稱及開始時間，重啟 Bot 或等下一次同步。可在測試環境將 `REMINDER_SYNC_TIME` 設為幾分鐘後，以便觀察每日同步。核對舊時間沒有提醒，新時間用更新後的名稱發送。再手動刪除另一筆測試事件，核對沒有舊提醒。手動建立且沒有 Bot 標記的事件也應無提醒。
+4. 測完手動清理 `[T08 TEST ...]` 事件並恢復同步設定。自動化測試使用 `npm run test:reminder`、`npm run typecheck` 與 `npm test`。

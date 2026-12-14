@@ -14,7 +14,10 @@ export interface ReminderKey {
 export interface ReminderJob extends ReminderKey {
   key: string;
   scheduledAt: string;
-  channelId: string;
+}
+
+export function reminderJobKey(key: ReminderKey): string {
+  return JSON.stringify([key.calendarId, key.eventId, key.eventStartTime, key.reminderType]);
 }
 
 export interface ReminderRecord extends ReminderKey {

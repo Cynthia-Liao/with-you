@@ -38,13 +38,22 @@ export class GoogleCalendarClient {
     }
   }
 
-  async getEvent(calendarId: string, eventId: string): Promise<calendar_v3.Schema$Event | null> {
+  async getEvent(calendarId: string, eventId: string, confirmCalendarAccess = false): Promise<calendar_v3.Schema$Event | null> {
     if (!this.events.get) throw new CalendarError("API", "Google Calendar event lookup is unavailable.");
     try {
       const { data } = await this.events.get({ calendarId, eventId, timeZone: "UTC" });
       return data;
     } catch (error) {
-      if (statusOf(error) === 404 || statusOf(error) === 410) return null;
+      const status = statusOf(error);
+      if (status === 404 && confirmCalendarAccess) {
+        // Google can also return 404 when access to the calendar itself was lost.
+        try {
+          await this.events.list({ calendarId, maxResults: 1, fields: "kind" });
+        } catch (accessError) {
+          throw calendarRequestError(accessError);
+        }
+      }
+      if (status === 404 || status === 410) return null;
       throw calendarRequestError(error);
     }
   }
@@ -107,17 +116,20 @@ function calendarRequestError(error: unknown): CalendarError {
     return error;
   }
   // SDK errors can contain headers and token responses. Inspect only status and error code.
-  const failure = error as { response?: { status?: number; data?: { error?: string } } };
+  const failure = error as { response?: { data?: { error?: string | { errors?: { reason?: string }[] } } } };
   const status = statusOf(error);
   const code = failure?.response?.data?.error;
   if (status === 401 || code === "invalid_grant" || code === "invalid_client" ||
       code === "unauthorized_client" || code === "invalid_token") {
     return new CalendarError("AUTH", "Google Calendar authorization failed. Check the OAuth credentials and run npm run calendar:authorize.");
   }
-  if (status === 403 || status === 404) {
+  const throttled = status === 403 && typeof code === "object" && code?.errors?.some(({ reason }) =>
+    reason === "rateLimitExceeded" || reason === "userRateLimitExceeded");
+  if ((status === 403 && !throttled) || status === 404) {
     return new CalendarError("API", "Cannot access the configured Google Calendar. Check its ID, the account's access, and whether the API is enabled.");
   }
-  return new CalendarError("API", "Google Calendar request failed. Check the connection or try again later.");
+  const retryable = status === undefined || status === 408 || status === 429 || status >= 500 || throttled === true;
+  return new CalendarError("API", "Google Calendar request failed. Check the connection or try again later.", retryable);
 }
 
 export async function createGoogleCalendarClient(config: CalendarConfig): Promise<GoogleCalendarClient> {

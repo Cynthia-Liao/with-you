@@ -3,10 +3,10 @@ import { eventSource, type CalendarEvent } from "../calendar/types";
 import { ChannelNotificationError, type ChannelNotifier } from "../discord/notification-service";
 import type { ResponseGenerator } from "../llm/response-generator";
 import type { ReminderRepository } from "../storage/reminder-repository";
-import { reminderTypes, type ReminderDelivery, type ReminderJob } from "./types";
+import { executionGraceMs } from "./sync-policy";
+import { reminderJobKey, reminderTypes, type ReminderDelivery, type ReminderJob } from "./types";
 
 const offset = { BEFORE_START: 10 * 60_000, AT_START: 0 };
-const executionGrace = 60_000;
 
 export class ReminderService {
   constructor(
@@ -22,44 +22,50 @@ export class ReminderService {
     if (!eligible(event)) return [];
     const start = parseTimestamp(event.startTime);
     const eventStartTime = new Date(start).toISOString();
-    const { calendarId, eventId, channelId } = event;
+    const { calendarId, eventId } = event;
     const now = this.clock();
     return reminderTypes.map((reminderType) => {
       const at = start - offset[reminderType];
-      const job: ReminderJob = {
-        key: JSON.stringify([calendarId, eventId, eventStartTime, reminderType]),
-        calendarId, eventId, eventStartTime, reminderType, scheduledAt: new Date(at).toISOString(), channelId,
-      };
+      const key = { calendarId, eventId, eventStartTime, reminderType };
+      const job = { ...key, key: reminderJobKey(key), scheduledAt: new Date(at).toISOString() };
       return { job, past: at < now };
     });
   }
 
-  async execute(job: ReminderJob): Promise<void> {
-    if (this.clock() < Date.parse(job.scheduledAt)) return;
+  async execute(job: ReminderJob, reconcile?: (event: CalendarEvent | null) => void): Promise<void> {
+    const scheduledAt = Date.parse(job.scheduledAt);
+    if (this.clock() < scheduledAt) return;
     const record = this.repository.findByKey(job);
     if (!record || record.status !== "PENDING" || !this.repository.claim(record.id)) return;
-    this.repository.finish(record.id, await this.deliver(job, record.id));
-  }
-
-  private async deliver(job: ReminderJob, recordId: string): Promise<ReminderDelivery> {
-    const tooLate = () => this.clock() - Date.parse(job.scheduledAt) > executionGrace;
-    if (tooLate()) return { status: "CANCELLED", errorCode: "MISSED_DEADLINE" };
+    if (this.clock() - scheduledAt > executionGraceMs) {
+      this.repository.finish(record.id, { status: "CANCELLED", errorCode: "MISSED_DEADLINE" });
+      return;
+    }
 
     let event: CalendarEvent | null;
     try {
       event = await this.getEvent(job.calendarId, job.eventId);
+      if (event && (event.calendarId !== job.calendarId || event.eventId !== job.eventId)) {
+        throw new Error("Unexpected Calendar event identity.");
+      }
     } catch {
-      return { status: "FAILED", errorCode: "CALENDAR_LOOKUP_FAILED" };
+      this.repository.finish(record.id, { status: "FAILED", errorCode: "CALENDAR_LOOKUP_FAILED" });
+      return;
     }
-    if (!event) return { status: "CANCELLED", errorCode: "EVENT_NOT_FOUND" };
-    if (!eligible(event)) return { status: "CANCELLED", errorCode: "EVENT_INELIGIBLE" };
-    if (event.calendarId !== job.calendarId || event.eventId !== job.eventId ||
-        parseTimestamp(event.startTime) !== Date.parse(job.eventStartTime)) {
-      return { status: "CANCELLED", errorCode: "EVENT_CHANGED" };
+    if (event && eligible(event) && parseTimestamp(event.startTime) === Date.parse(job.eventStartTime)) {
+      this.repository.finish(record.id, await this.deliver(job, record.id, event, scheduledAt));
+      return;
     }
-    if (event.channelId !== job.channelId) return { status: "CANCELLED", errorCode: "CHANNEL_CHANGED" };
-    if (tooLate()) return { status: "CANCELLED", errorCode: "MISSED_DEADLINE" };
+    const invalid = !event ? "EVENT_NOT_FOUND" : eligible(event) ? "EVENT_CHANGED" : "EVENT_INELIGIBLE";
+    this.repository.finish(record.id, { status: "CANCELLED", errorCode: invalid });
+    reconcile?.(event);
+  }
 
+  private async deliver(
+    job: ReminderJob, recordId: string, event: CalendarEvent & { channelId: string }, scheduledAt: number,
+  ): Promise<ReminderDelivery> {
+    const tooLate = () => this.clock() - scheduledAt > executionGraceMs;
+    if (tooLate()) return { status: "CANCELLED", errorCode: "MISSED_DEADLINE" };
     let content: string;
     try {
       content = await this.generator.generate({

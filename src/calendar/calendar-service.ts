@@ -33,10 +33,12 @@ export class CalendarService {
     throw new CalendarWriteError("WRITE_UNKNOWN");
   }
 
-  async getEvent(eventId: string): Promise<CalendarEvent | null> {
+  async getEvent(eventId: string, confirmCalendarAccess = false): Promise<CalendarEvent | null> {
     if (!eventId.trim()) throw new CalendarError("RANGE", "Google Calendar event ID is required.");
     if (!this.client.getEvent) throw new CalendarError("API", "Google Calendar event lookup is unavailable.");
-    const response = await this.client.getEvent(this.calendarId, eventId);
+    const response = confirmCalendarAccess
+      ? await this.client.getEvent(this.calendarId, eventId, true)
+      : await this.client.getEvent(this.calendarId, eventId);
     return response ? toCalendarEvent(this.calendarId, response) ?? null : null;
   }
 

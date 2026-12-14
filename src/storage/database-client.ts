@@ -63,6 +63,8 @@ export class DatabaseClient {
           UNIQUE (calendar_id, event_id, event_start_time, reminder_type),
           CHECK ((status = 'SENT') = (sent_at IS NOT NULL))
         ) STRICT;
+        CREATE INDEX IF NOT EXISTS reminders_pending_by_event
+          ON reminders (calendar_id, event_id) WHERE status = 'PENDING';
       `));
     } catch {
       this.close();
@@ -73,16 +75,16 @@ export class DatabaseClient {
   all(sql: string, ...params: SQLInputValue[]): Record<string, SQLOutputValue>[] {
     try {
       return this.connection.prepare(sql).all(...params);
-    } catch {
-      throw new Error("SQLite read failed.");
+    } catch (error) {
+      throw databaseError("SQLite read failed.", error);
     }
   }
 
   run(sql: string, ...params: SQLInputValue[]): number {
     try {
       return Number(this.connection.prepare(sql).run(...params).changes);
-    } catch {
-      throw new Error("SQLite write failed.");
+    } catch (error) {
+      throw databaseError("SQLite write failed.", error);
     }
   }
 
@@ -115,4 +117,15 @@ export class DatabaseClient {
       throw new Error("SQLite transaction failed.");
     }
   }
+}
+
+export class DatabaseBusyError extends Error {}
+
+function databaseError(message: string, error: unknown): Error {
+  const code = (error as { errcode?: number })?.errcode;
+  // SQLite stores the primary result code in the low byte of extended codes.
+  if (typeof code === "number" && ((code & 0xff) === 5 || (code & 0xff) === 6)) {
+    return new DatabaseBusyError(message);
+  }
+  return new Error(message);
 }

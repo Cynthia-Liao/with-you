@@ -11,6 +11,8 @@ interface ScheduledTask {
   timer?: ReturnType<typeof setTimeout>;
 }
 
+export class SchedulerStateError extends Error {}
+
 export class Scheduler {
   private readonly jobs = new Map<string, ScheduledTask>();
   private readonly running = new Set<Promise<void>>();
@@ -19,7 +21,7 @@ export class Scheduler {
   constructor(private readonly clock = Date.now, private readonly timers: TimerDriver = { setTimeout, clearTimeout }) {}
 
   schedule(key: string, at: number, run: () => Promise<void>): boolean {
-    if (this.closed || !Number.isFinite(at)) throw new Error("Cannot schedule reminder.");
+    if (this.closed || !Number.isFinite(at)) throw new SchedulerStateError("Cannot schedule reminder.");
     if (this.jobs.has(key)) return false;
     const task = { at, run };
     this.jobs.set(key, task);
@@ -30,6 +32,10 @@ export class Scheduler {
       throw error;
     }
     return true;
+  }
+
+  has(key: string): boolean {
+    return this.jobs.has(key);
   }
 
   cancel(key: string): boolean {
@@ -60,7 +66,7 @@ export class Scheduler {
         return;
       }
       this.jobs.delete(key);
-      const running = Promise.resolve().then(task.run);
+      const running = (async () => task.run())();
       this.running.add(running);
       void running.catch(() => console.error("Reminder job failed unexpectedly."))
         .finally(() => this.running.delete(running));

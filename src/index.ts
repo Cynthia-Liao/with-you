@@ -41,7 +41,7 @@ async function main(): Promise<void> {
     });
   } catch {
     database.close();
-    console.error("Cannot initialize Calendar workflow. Check the Gemini model settings and APP_TIMEZONE.");
+    console.error("Cannot initialize Calendar workflow. Check Gemini, APP_TIMEZONE, and REMINDER_SYNC settings.");
     process.exitCode = 1;
     return;
   }
