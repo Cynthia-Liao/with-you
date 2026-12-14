@@ -8,12 +8,16 @@ import { ResponseGenerator } from "../llm/response-generator";
 import { Scheduler } from "../reminder/scheduler";
 import { ReminderService } from "../reminder/service";
 import { ReminderSync } from "../reminder/sync";
+import { readReminderSyncPolicy } from "../reminder/sync-policy";
+import { startReminderSynchronization } from "../reminder/sync-schedule";
 import type { PendingActionRepository } from "../storage/pending-action-repository";
 import type { ReminderRepository } from "../storage/reminder-repository";
 import type { PendingActionWorkflow } from "../pending/workflow";
+import { ActionSwitchWorkflow } from "./action-switch-workflow";
+import { DeleteEventWorkflow } from "./delete-workflow";
 import { ConfirmationWorkflow } from "./confirmation-workflow";
 import { CreateEventWorkflow } from "./create-workflow";
-import { createInteractionHandler, createMessageHandler, type HandleMessage } from "./message-handler";
+import { controlsFor, createInteractionHandler, createMessageHandler, type HandleMessage } from "./message-handler";
 import { WorkflowManager } from "./workflow-manager";
 
 export async function setupQueryHandler(
@@ -66,28 +70,49 @@ export async function setupCalendarHandlers(apiKey: string | undefined, env: Nod
   const generator = new ResponseGenerator(client, generatorModel);
   const reminderRepository = pending?.reminderRepository;
   const scheduler = reminderRepository && new Scheduler();
+  const syncPolicy = scheduler && readReminderSyncPolicy(env, timezone);
+  let synchronization: ReturnType<typeof startReminderSynchronization> | undefined;
   let notifyChannel: ChannelNotifier | undefined;
   const reminderSync = reminderRepository && scheduler && new ReminderSync(reminderRepository, scheduler,
     new ReminderService(reminderRepository, async (calendarId, eventId) => {
       const current = await getCalendar();
       if (current.calendarId !== calendarId) throw new Error("Reminder calendar unavailable.");
-      return current.getEvent(eventId);
+      return current.getEvent(eventId, true);
     }, generator, async (channelId, content, nonce) => {
       if (!notifyChannel) throw new Error("Reminder notification unavailable.");
       await notifyChannel(channelId, content, nonce);
     }, timezone));
   const drafts = pending && new CreateEventWorkflow(calendarOperations, pending.workflow);
+  const deletes = pending && new DeleteEventWorkflow(getCalendar, pending.workflow, pending.repository, reminderSync);
+  const switching = pending && drafts && deletes &&
+    new ActionSwitchWorkflow(pending.allowedUserId, pending.workflow, drafts, deletes);
   const confirmation = pending && drafts &&
-    new ConfirmationWorkflow(pending.allowedUserId, pending.repository, pending.workflow, getCalendar, drafts, reminderSync);
-  const workflow = new WorkflowManager(calendarOperations, drafts, confirmation);
+    new ConfirmationWorkflow(pending.allowedUserId, pending.repository, pending.workflow, getCalendar, drafts, reminderSync, deletes);
+  const workflow = new WorkflowManager(calendarOperations, drafts, confirmation, deletes, switching);
+  const recoverOperations = () => confirmation?.recover(timezone, async (action, context) => {
+    if (notifyChannel) await notifyChannel(action.channelId, await generator.generate(context), undefined, controlsFor(context));
+  });
   return {
     handleMessage: client && parserModel
       ? createMessageHandler(timezone, new LlmParser(client, parserModel), workflow, generator, pending?.repository)
       : undefined,
     handleInteraction: createInteractionHandler(timezone, workflow, generator),
     connectReminders(notify: ChannelNotifier) { notifyChannel = notify; },
-    async closeReminders() { await scheduler?.close(); },
-    async recover() { await confirmation?.recover(); },
+    async closeReminders() {
+      synchronization?.stop();
+      await scheduler?.close();
+    },
+    async recover() {
+      if (!scheduler || !reminderSync || !syncPolicy) {
+        await recoverOperations();
+        return;
+      }
+      synchronization ??= startReminderSynchronization(scheduler, syncPolicy, async (range, startup) => {
+        if (startup) await recoverOperations();
+        return reminderSync.syncRange(await getCalendar(), range);
+      });
+      await synchronization.ready;
+    },
   };
 }
 

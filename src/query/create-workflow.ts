@@ -6,9 +6,8 @@ import { isDeepStrictEqual } from "node:util";
 import type { CreateEventPayload, PendingAction } from "../pending/types";
 import { PendingActionError, type PendingActionWorkflow } from "../pending/workflow";
 import { assignTimes, DraftInputError, editDraft } from "./create-draft";
-import type { CreateResponse, MessageInput, ParserOutput, ResponseContext } from "./types";
+import type { CreateCommand, CreateResponse, MessageInput, ResponseContext } from "./types";
 
-type CreateCommand = Extract<ParserOutput, { relationship: string }>;
 type CreateAction = Extract<PendingAction, { actionType: "create" }>;
 export interface DraftTurn {
   message: MessageInput;
@@ -46,7 +45,7 @@ export class CreateEventWorkflow {
       const { payload, question } = editDraft({}, command.fields, command.dateText, message.receivedAt, timezone);
       const saved = this.pending.create(message, { actionType: "create", payload });
       if (saved.actionType !== "create") throw new Error("Unexpected draft type.");
-      return question ? { type: "draft_clarification", question } : this.evaluate(saved, timezone);
+      return this.resume(saved, timezone, question);
     }
     if (!active) return notice("inactive");
     if (active.channelId !== message.channelId) {
@@ -83,6 +82,22 @@ export class CreateEventWorkflow {
       return { type: "draft_clarification", question: "請提供要補充的資料，或說明要修改哪個欄位。" };
     }
     return this.evaluate(current, timezone);
+  }
+
+  resume(action: CreateAction, timezone: string, question?: string): Promise<ResponseContext> {
+    return question ? Promise.resolve({ type: "draft_clarification", question }) : this.evaluate(action, timezone);
+  }
+
+  async present(action: CreateAction, timezone: string): Promise<ResponseContext> {
+    const { status, version, id } = action;
+    const { title, startTime, endTime, candidateSlots, durationMinutes } = action.payload;
+    if (status === "AWAITING_CONFIRMATION" && title && startTime && endTime) {
+      return { type: "draft_ready", title, range: { start: startTime, end: endTime }, actionId: id, version, timezone };
+    }
+    if (status === "AWAITING_SELECTION" && candidateSlots && durationMinutes) {
+      return { type: "draft_slots", slots: candidateSlots, duration: durationMinutes, version, timezone };
+    }
+    return { type: "draft_clarification", question: "請繼續補充原本草稿的名稱、日期或時段。" };
   }
 
   async refreshAfterConflict(action: CreateAction, range: TimeRange, timezone: string): Promise<ResponseContext> {
@@ -211,8 +226,8 @@ export function readVersion(text: string): number | undefined {
   return number && Number.isSafeInteger(number) ? number : undefined;
 }
 
-function readOrdinal(text: string): number | undefined {
-  const value = /^(?:第\s*)?([\d一二兩三四五六七八九十]+)\s*(?:個|项|項|段)?$/.exec(text.normalize("NFKC").trim());
+export function readOrdinal(text: string): number | undefined {
+  const value = /^(?:第\s*)?([\d一二兩三四五六七八九十]+)\s*(?:個|个|筆|笔|项|項|段|場|场)?$/.exec(text.normalize("NFKC").trim());
   const number = value && numeral(value[1]);
   return number && Number.isSafeInteger(number) ? number : undefined;
 }

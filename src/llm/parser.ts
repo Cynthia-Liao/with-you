@@ -1,15 +1,20 @@
 import { resolveDateRange } from "../query/date-range";
-import type { ParserInput, ParserOutput } from "../query/types";
+import { deleteIntents, switchIntents, type DeleteCommand, type ParserInput, type ParserOutput } from "../query/types";
 import { createIntents, draftFieldsSchema, validateDraftFields, type CreateIntent } from "../query/create-input";
 import type { LlmClient } from "./client";
 import { parserPrompt } from "./parser-prompt";
 
+const deleteTextFields = ["keyword", "startTime", "endTime", "endDateText", "dayPeriod", "selectionText", "versionText"];
+
 const schema = {
   type: "object",
   properties: {
-    intent: { type: "string", enum: ["query_events", "needs_clarification", "unsupported", "unclear", ...createIntents] },
+    intent: { type: "string", enum: ["query_events", "needs_clarification", "unsupported", "unclear", ...createIntents, ...deleteIntents, ...switchIntents, "unsupported_delete"] },
     dateText: { type: "string" },
-    fields: draftFieldsSchema,
+    fields: {
+      ...draftFieldsSchema,
+      properties: { ...draftFieldsSchema.properties, keyword: { type: "string" }, endDateText: { type: "string" } },
+    },
   },
   required: ["intent", "dateText"],
   additionalProperties: false,
@@ -25,6 +30,24 @@ export class LlmParser {
       throw new Error("Invalid Calendar parser output.");
     }
     const { intent, dateText } = result;
+    const rawFields = "fields" in result ? result.fields : undefined;
+    // Clear read-only wording takes precedence if a model mistakes a queried event name for a write.
+    const readOnly = isReadOnlyQuestion(input.currentMessage);
+    if (readOnly && (intent === "create_event" || intent === "delete_event" || intent === "new_operation")) {
+      const range = dateText.trim() && resolveDateRange(input, dateText.trim());
+      return range ? { intent: "query_events", range } : { intent: "needs_clarification" };
+    }
+    if (deleteIntents.some((candidate) => candidate === intent)) {
+      if (dateText && !input.currentMessage.includes(dateText)) throw new Error("Invalid delete date.");
+      const fields = validateDeleteFields(rawFields, input.currentMessage);
+      return { intent: intent as DeleteCommand["intent"], relationship: intent === "delete_event" ? "new" : "current", dateText, fields };
+    }
+    if (intent === "unsupported_delete" || switchIntents.some((candidate) => candidate === intent)) {
+      if (dateText || Object.keys(validateDraftFields(rawFields, input.currentMessage)).length) {
+        throw new Error("Unexpected fields for Calendar operation.");
+      }
+      return { intent: intent as typeof switchIntents[number] | "unsupported_delete" };
+    }
     if (createIntents.some((candidate) => candidate === intent)) {
       if (dateText && !input.currentMessage.includes(dateText)) {
         throw new Error("Calendar draft date lacks original text.");
@@ -56,4 +79,24 @@ export class LlmParser {
     }
     throw new Error("Invalid Calendar parser output.");
   }
+}
+
+function validateDeleteFields(value: unknown, message: string): DeleteCommand["fields"] {
+  if (value === undefined) return {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid delete fields.");
+  for (const [key, field] of Object.entries(value)) {
+    if (!deleteTextFields.includes(key) || typeof field !== "string" || !field.trim() || !message.includes(field) ||
+        (key === "dayPeriod" && field !== "上午" && field !== "下午")) {
+      throw new Error("Invalid delete field.");
+    }
+  }
+  return value as DeleteCommand["fields"];
+}
+
+function isReadOnlyQuestion(message: string): boolean {
+  const text = message.trim();
+  if (/^(?:(?:請)?(?:幫我|替我)?\s*)?(?:新增|建立|安排|刪除|刪掉|取消)/.test(text)) return false;
+  const asksToRead = /^(?:(?:請)?(?:幫我|替我)?\s*(?:查(?:一下|詢|看|查)|看(?:看|一下))|(?:請問)?[^，。？！?]{0,24}(?:有沒有|有什麼|有哪些)(?:行程|會議|事(?:情)?)\s*[？?。]*$)/.test(text);
+  const alsoWrites = /(?:[，,。；;]|順便|然後)\s*(?:幫我|請)?(?:新增|建立|安排|刪除|刪掉|取消)/.test(text);
+  return asksToRead && !alsoWrites;
 }

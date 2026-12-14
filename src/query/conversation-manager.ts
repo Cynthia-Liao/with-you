@@ -12,7 +12,8 @@ export function buildParserInput(
   const action = repository?.findActive(message.userId);
   if (action && action.channelId === message.channelId && isActive(action.status) &&
       (action.expiresAt === null || Date.parse(action.expiresAt) > now.getTime())) {
-    input.activePendingAction = { actionType: action.actionType, status: action.status };
+    input.activePendingAction = { actionType: action.actionType, status: action.status,
+      ...(action.pendingSwitch && { switchTo: action.pendingSwitch.draft.actionType }) };
   }
   return input;
 }

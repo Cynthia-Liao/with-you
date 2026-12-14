@@ -2,13 +2,13 @@ import { google, type calendar_v3 } from "googleapis";
 import type { CalendarConfig } from "./config";
 import { CalendarError, CalendarWriteError } from "./errors";
 import { allowsEventWrites, loadCalendarAuth } from "./oauth";
-import type { TimeRange } from "./types";
+import type { DeleteEventInput, DeleteEventResult, TimeRange } from "./types";
 import { validateTimeRange } from "./time";
 
 export class GoogleCalendarClient {
   constructor(
     private readonly events: Pick<calendar_v3.Resource$Events, "list"> &
-      Partial<Pick<calendar_v3.Resource$Events, "insert" | "get">>,
+      Partial<Pick<calendar_v3.Resource$Events, "insert" | "get" | "delete">>,
     private readonly freebusy?: Pick<calendar_v3.Resource$Freebusy, "query">,
     private readonly writeAuthorized = true,
   ) {}
@@ -38,13 +38,48 @@ export class GoogleCalendarClient {
     }
   }
 
-  async getEvent(calendarId: string, eventId: string): Promise<calendar_v3.Schema$Event | null> {
+  async deleteEvent(input: DeleteEventInput): Promise<DeleteEventResult> {
+    if (!this.writeAuthorized) throw new CalendarWriteError("AUTH_REJECTED");
+    if (!this.events.delete) throw new CalendarWriteError("WRITE_REJECTED");
+    try {
+      await this.events.delete({ calendarId: input.calendarId, eventId: input.eventId }, {
+        headers: { "If-Match": input.etag }, retry: false,
+      });
+      return "deleted";
+    } catch (error) {
+      const status = statusOf(error);
+      if (status === 412) return "changed";
+      if (status === 404 || status === 410) return "check_absence";
+      const failure = calendarRequestError(error);
+      if (failure.code === "AUTH" || (status === 403 && !failure.retryable)) throw new CalendarWriteError("AUTH_REJECTED");
+      if (status !== undefined && status >= 400 && status < 500 && status !== 408) {
+        throw new CalendarWriteError("WRITE_REJECTED");
+      }
+      throw new CalendarWriteError("WRITE_UNKNOWN");
+    }
+  }
+
+  async getEvent(calendarId: string, eventId: string, confirmCalendarAccess: boolean | "write" = false): Promise<calendar_v3.Schema$Event | null> {
     if (!this.events.get) throw new CalendarError("API", "Google Calendar event lookup is unavailable.");
     try {
       const { data } = await this.events.get({ calendarId, eventId, timeZone: "UTC" });
       return data;
     } catch (error) {
-      if (statusOf(error) === 404 || statusOf(error) === 410) return null;
+      const status = statusOf(error);
+      if ((status === 404 && confirmCalendarAccess) || (status === 410 && confirmCalendarAccess === "write")) {
+        // Google can also return 404 when access to the calendar itself was lost.
+        try {
+          const { data } = await this.events.list({
+            calendarId, maxResults: 1, fields: confirmCalendarAccess === "write" ? "accessRole" : "kind",
+          });
+          if (confirmCalendarAccess === "write" && data.accessRole !== "writer" && data.accessRole !== "owner") {
+            throw new CalendarError("AUTH", "Full event access is required to verify the delete target is absent.");
+          }
+        } catch (accessError) {
+          throw calendarRequestError(accessError);
+        }
+      }
+      if (status === 404 || status === 410) return null;
       throw calendarRequestError(error);
     }
   }
@@ -107,17 +142,20 @@ function calendarRequestError(error: unknown): CalendarError {
     return error;
   }
   // SDK errors can contain headers and token responses. Inspect only status and error code.
-  const failure = error as { response?: { status?: number; data?: { error?: string } } };
+  const failure = error as { response?: { data?: { error?: string | { errors?: { reason?: string }[] } } } };
   const status = statusOf(error);
   const code = failure?.response?.data?.error;
   if (status === 401 || code === "invalid_grant" || code === "invalid_client" ||
       code === "unauthorized_client" || code === "invalid_token") {
     return new CalendarError("AUTH", "Google Calendar authorization failed. Check the OAuth credentials and run npm run calendar:authorize.");
   }
-  if (status === 403 || status === 404) {
+  const throttled = status === 403 && typeof code === "object" && code?.errors?.some(({ reason }) =>
+    reason === "rateLimitExceeded" || reason === "userRateLimitExceeded");
+  if ((status === 403 && !throttled) || status === 404) {
     return new CalendarError("API", "Cannot access the configured Google Calendar. Check its ID, the account's access, and whether the API is enabled.");
   }
-  return new CalendarError("API", "Google Calendar request failed. Check the connection or try again later.");
+  const retryable = status === undefined || status === 408 || status === 429 || status >= 500 || throttled === true;
+  return new CalendarError("API", "Google Calendar request failed. Check the connection or try again later.", retryable);
 }
 
 export async function createGoogleCalendarClient(config: CalendarConfig): Promise<GoogleCalendarClient> {

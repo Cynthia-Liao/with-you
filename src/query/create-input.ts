@@ -81,9 +81,11 @@ function titleWithoutDuration(title: string, message: string, duration: unknown)
   return [before + after, `${before} ${after}`].some((activity) => normalizeSpace(activity).includes(expected));
 }
 
-export function explicitConfirmation(text: string): { version?: number } | undefined {
+export function explicitConfirmation(text: string, actionType: "create" | "delete" = "create"): { version?: number } | undefined {
   const normalized = text.normalize("NFKC").trim();
-  const match = /^(?:(?:好(?:的)?|可以|對)[,、\s]+)?(?:我?確認(?:新增|這個(?:草稿|行程)?)?|就這(?:個|樣)(?:吧|了)?|(?:請|幫我|麻煩幫我)(?:把這個(?:行程|草稿))?(?:記到|加入|加到|放進)(?:\s*Google\s*)?行事曆)(?:[,、\s]*版本\s*(\d+))?[。!]*$/i.exec(normalized);
+  const match = actionType === "delete"
+    ? /^(?:(?:好(?:的)?|可以|對)[,、\s]+)?(?:我?確認(?:刪除(?:這(?:個|筆)行程)?)?|(?:請|幫我|請幫我)(?:刪除|刪掉)這(?:個|筆)行程|(?:可以|就)刪(?:除|掉)?(?:吧|了)?|刪除吧)(?:[,、\s]*版本\s*(\d+))?[。!]*$/.exec(normalized)
+    : /^(?:(?:好(?:的)?|可以|對)[,、\s]+)?(?:我?確認(?:新增|這個(?:草稿|行程)?)?|就這(?:個|樣)(?:吧|了)?|(?:請|幫我|麻煩幫我)(?:把這個(?:行程|草稿))?(?:記到|加入|加到|放進)(?:\s*Google\s*)?行事曆)(?:[,、\s]*版本\s*(\d+))?[。!]*$/i.exec(normalized);
   if (!match) return undefined;
   const version = match[1] === undefined ? undefined : Number(match[1]);
   return version !== undefined && (!Number.isSafeInteger(version) || version < 1) ? undefined : { version };

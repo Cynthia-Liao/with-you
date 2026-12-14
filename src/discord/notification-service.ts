@@ -2,7 +2,7 @@ import { ChannelType, type Client, type TextChannel } from "discord.js";
 import type { ConfirmationControls } from "../query/types";
 import { confirmationButtons } from "./confirmation-buttons";
 
-export type ChannelNotifier = (channelId: string, content: string, nonce?: string) => Promise<void>;
+export type ChannelNotifier = (channelId: string, content: string, nonce?: string, controls?: ConfirmationControls) => Promise<void>;
 
 export class ChannelNotificationError extends Error {
   constructor(readonly code: "CHANNEL_UNAVAILABLE" | "CHANNEL_FORBIDDEN" | "DISCORD_SEND_FAILED" | "DISCORD_DELIVERY_UNKNOWN") {
@@ -11,14 +11,14 @@ export class ChannelNotificationError extends Error {
 }
 
 export function createChannelNotifier(client: Pick<Client, "channels">): ChannelNotifier {
-  return async (channelId, content, nonce) => {
+  return async (channelId, content, nonce, controls) => {
     try {
       const channel = await client.channels.fetch(channelId);
       if (channel?.type !== ChannelType.GuildText) throw new ChannelNotificationError("CHANNEL_UNAVAILABLE");
       if (nonce) {
         await channel.send({ content, allowedMentions: { parse: [] }, nonce, enforceNonce: true });
       } else {
-        await sendToChannel(channel, content);
+        await sendToChannel(channel, content, controls);
       }
     } catch (error) {
       if (error instanceof ChannelNotificationError) throw error;

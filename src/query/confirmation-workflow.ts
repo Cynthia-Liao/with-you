@@ -8,6 +8,7 @@ import { PendingActionError, type PendingActionWorkflow } from "../pending/workf
 import type { ReminderSync } from "../reminder/sync";
 import type { ReminderSyncResult } from "../reminder/types";
 import type { PendingActionRepository } from "../storage/pending-action-repository";
+import type { DeleteEventWorkflow } from "./delete-workflow";
 import type { CreateEventWorkflow } from "./create-workflow";
 import type { ButtonCommand, ConfirmationResponse, ResponseContext } from "./types";
 
@@ -23,6 +24,7 @@ export class ConfirmationWorkflow {
     private readonly getCalendar: () => Promise<WriteCalendar>,
     private readonly drafts: Pick<CreateEventWorkflow, "refreshAfterConflict">,
     private readonly reminders?: Pick<ReminderSync, "syncEvent">,
+    private readonly deletes?: Pick<DeleteEventWorkflow, "confirm" | "recover">,
   ) {}
 
   async handle(command: ButtonCommand, timezone: string): Promise<ResponseContext> {
@@ -30,18 +32,17 @@ export class ConfirmationWorkflow {
     const reference = { id: command.actionId, userId: command.userId, channelId: command.channelId, version: command.version };
     try {
       const current = this.repository.get(reference.id);
-      if (!ownsCreate(current, command)) return notice("invalid");
-      if (current.status === "COMPLETED" || current.status === "PARTIALLY_COMPLETED") return notice("already_completed");
-      if (current.status === "EXECUTING") return notice("unknown");
-      if (current.status !== "AWAITING_CONFIRMATION") return notice("invalid");
+      if (!ownsAction(current, command) || (command.kind && command.kind !== current.actionType)) return notice("invalid");
+      const terminal = executionNotice(current);
+      if (terminal) return terminal;
       const waiting = this.pending.getWaiting(reference);
-      if (waiting.actionType !== "create" || waiting.status !== "AWAITING_CONFIRMATION") return notice("invalid");
-
       if (command.operation === "cancel") {
         this.pending.cancel(reference);
         return { type: "draft_notice", reason: "cancelled" };
       }
-      if (command.operation !== "confirm") return notice("invalid");
+      if (command.operation !== "confirm" || waiting.pendingSwitch || waiting.status !== "AWAITING_CONFIRMATION") return notice("invalid");
+
+      if (waiting.actionType === "delete") return await this.deletes?.confirm(waiting, timezone) ?? notice("invalid");
 
       const input = buildEventInput(waiting);
       if (!input || localDate(input.startTime, timezone) !== localDate(input.endTime, timezone) ||
@@ -70,17 +71,19 @@ export class ConfirmationWorkflow {
     } catch (error) {
       if (error instanceof PendingActionError) {
         const current = this.repository.get(reference.id);
-        if (ownsCreate(current, command)) {
-          if (current.status === "COMPLETED" || current.status === "PARTIALLY_COMPLETED") return notice("already_completed");
-          if (current.status === "EXECUTING") return notice("unknown");
-        }
+        if (ownsAction(current, command)) return executionNotice(current) ?? notice("invalid");
         return notice("invalid");
+      }
+      const current = this.repository.get(reference.id);
+      if (ownsAction(current, command) && current.actionType === "delete" && current.status === "EXECUTING") {
+        return { type: "delete_notice", reason: "unknown" };
       }
       return { type: "error", source: "draft" };
     }
   }
 
-  async recover(): Promise<void> {
+  async recover(timezone = "Asia/Taipei", notify?: (action: PendingAction, response: ResponseContext) => Promise<void>): Promise<void> {
+    await this.deletes?.recover(this.allowedUserId, timezone, notify);
     for (const action of this.repository.findExecutingCreates()) {
       if (action.actionType !== "create" || action.userId !== this.allowedUserId) continue;
       const execution = readExecution(action);
@@ -95,7 +98,7 @@ export class ConfirmationWorkflow {
           const calendar = await this.getCalendar();
           if (execution.calendarId !== calendar.calendarId) continue;
           const event = await this.verify(calendar, input);
-          if (event) this.finishSuccess(action, event, this.reminders ? reminderFailure("STARTUP_RECOVERY_DEFERRED") : undefined);
+          if (event) this.finishSuccess(action, event, this.syncReminders(event));
         }
       } catch {
         // A failed check or concurrent version change leaves the durable state authoritative.
@@ -123,20 +126,21 @@ export class ConfirmationWorkflow {
       event = await this.verify(calendar, input);
     }
     if (!event) return notice("unknown");
-    let reminders: ReminderSyncResult | undefined;
-    if (this.reminders) {
-      try {
-        reminders = this.reminders.syncEvent(event);
-      } catch {
-        reminders = reminderFailure("REMINDER_REGISTRATION_FAILED");
-      }
-    }
+    const reminders = this.syncReminders(event);
     try {
       this.finishSuccess(action, event, reminders);
     } catch {
       return notice("unknown");
     }
     return { type: "event_created", event, timezone, ...(reminders && { reminders }) };
+  }
+
+  private syncReminders(event: CalendarEvent): ReminderSyncResult | undefined {
+    try {
+      return this.reminders?.syncEvent(event);
+    } catch {
+      return { outcome: "PARTIAL", records: [], errorCode: "REMINDER_REGISTRATION_FAILED" };
+    }
   }
 
   private async verify(calendar: WriteCalendar, input: CreateEventInput): Promise<CalendarEvent | null> {
@@ -155,12 +159,17 @@ export class ConfirmationWorkflow {
   }
 }
 
-function reminderFailure(errorCode: string): ReminderSyncResult {
-  return { outcome: "PARTIAL", records: [], errorCode };
+function ownsAction(action: PendingAction | undefined, command: ButtonCommand): action is PendingAction {
+  return !!action && action.userId === command.userId && action.channelId === command.channelId;
 }
 
-function ownsCreate(action: PendingAction | undefined, command: ButtonCommand): action is CreateAction {
-  return !!action && action.actionType === "create" && action.userId === command.userId && action.channelId === command.channelId;
+function executionNotice(action: PendingAction): ResponseContext | undefined {
+  const finished = action.status === "COMPLETED" || action.status === "PARTIALLY_COMPLETED";
+  if (finished || action.status === "EXECUTING") {
+    return action.actionType === "delete"
+      ? { type: "delete_notice", reason: finished ? "already_handled" : "unknown" }
+      : notice(finished ? "already_completed" : "unknown");
+  }
 }
 
 function buildEventInput(action: CreateAction): CreateEventInput | undefined {

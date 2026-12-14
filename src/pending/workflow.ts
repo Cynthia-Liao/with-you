@@ -54,6 +54,7 @@ export class PendingActionWorkflow {
   update(reference: ActionReference, draft: ActionDraft, status?: WaitingStatus): PendingAction {
     const now = this.clock();
     const action = this.requireWaiting(reference, now);
+    if (action.pendingSwitch) throw new PendingActionError("INVALID_STATE");
     const nextStatus = status ?? action.status;
     if (!waitingTransitions[action.status].includes(nextStatus) || draft.actionType !== action.actionType) {
       throw new PendingActionError("INVALID_STATE");
@@ -68,17 +69,51 @@ export class PendingActionWorkflow {
   cancel(reference: ActionReference): PendingAction {
     const now = this.clock();
     const action = this.requireWaiting(reference, now);
-    return this.updateStored(action, { ...action, status: "CANCELLED", expiresAt: null, finishedAt: now.toISOString() }, now);
+    return this.updateStored(action, { ...withoutSwitch(action), status: "CANCELLED", expiresAt: null, finishedAt: now.toISOString() }, now);
   }
 
   getWaiting(reference: ActionReference): PendingAction & { status: WaitingStatus } {
     return this.requireWaiting(reference, this.clock());
   }
 
+  proposeSwitch(reference: ActionReference, request: NonNullable<PendingAction["pendingSwitch"]>): PendingAction {
+    const now = this.clock();
+    const action = this.requireWaiting(reference, now);
+    if (action.pendingSwitch) throw new PendingActionError("INVALID_STATE");
+    validateDraft(request.draft);
+    return this.updateStored(action, { ...action, pendingSwitch: request, expiresAt: deadline(now) }, now);
+  }
+
+  resolveSwitch(reference: ActionReference, switchAction: boolean): PendingAction {
+    const now = this.clock();
+    const action = this.requireWaiting(reference, now);
+    if (!action.pendingSwitch) throw new PendingActionError("INVALID_STATE");
+    if (!switchAction) {
+      return this.updateStored(action, { ...withoutSwitch(action), expiresAt: deadline(now) }, now);
+    }
+    const { draft } = action.pendingSwitch;
+    // Release the active slot and claim it for the replacement in the same SQLite transaction.
+    return this.repository.transaction(() => {
+      this.cancel(action);
+      return this.create(action, draft);
+    });
+  }
+
+  reopenDelete(reference: ActionReference, draft: Extract<ActionDraft, { actionType: "delete" }>,
+    status: "COLLECTING" | "AWAITING_CONFIRMATION"): PendingAction {
+    const now = this.clock();
+    const action = this.requireReference(reference);
+    if (action.actionType !== "delete" || action.status !== "EXECUTING") {
+      throw new PendingActionError("INVALID_STATE");
+    }
+    validateDraft(draft);
+    return this.updateStored(action, { ...action, ...draft, status, expiresAt: deadline(now), executionResult: null }, now);
+  }
+
   beginExecution(reference: ActionReference, executionResult: JsonObject | null = null): PendingAction {
     const now = this.clock();
     const action = this.requireWaiting(reference, now);
-    if (action.status !== "AWAITING_CONFIRMATION") {
+    if (action.status !== "AWAITING_CONFIRMATION" || action.pendingSwitch) {
       throw new PendingActionError("INVALID_STATE");
     }
     return this.updateStored(action, { ...action, status: "EXECUTING", expiresAt: null, executionResult }, now);
@@ -112,7 +147,7 @@ export class PendingActionWorkflow {
       const expired: PendingAction[] = [];
       for (const action of due) {
         const next: PendingAction = {
-          ...action, status: "EXPIRED", version: action.version + 1,
+          ...withoutSwitch(action), status: "EXPIRED", version: action.version + 1,
           updatedAt: now.toISOString(), finishedAt: now.toISOString(),
         };
         if (this.repository.save(next, action.version)) {
@@ -154,12 +189,22 @@ export class PendingActionWorkflow {
   }
 }
 
+function withoutSwitch(action: PendingAction): PendingAction {
+  const { pendingSwitch, ...retained } = action;
+  return retained;
+}
+
 function deadline(now: Date): string {
   return new Date(now.getTime() + waitMilliseconds).toISOString();
 }
 
 function validateDraft(draft: ActionDraft): void {
   if (draft.actionType !== "create") {
+    const { searchTimeRange, target, targetEventId } = draft.payload;
+    if (searchTimeRange) validateTimeRange(searchTimeRange);
+    if (target && (target.eventId !== targetEventId || !target.eventId || !target.calendarId || !target.etag)) {
+      throw new PendingActionError("INVALID_DRAFT");
+    }
     return;
   }
   const { startTime, endTime, durationMinutes } = draft.payload;
