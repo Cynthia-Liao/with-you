@@ -8,7 +8,10 @@ import { reminderJobKey, reminderTypes, type ReminderDelivery, type ReminderJob 
 
 const offset = { BEFORE_START: 10 * 60_000, AT_START: 0 };
 
+type ReminderExecution = { deleted: boolean };
+
 export class ReminderService {
+  private readonly executions = new Map<ReminderJob, ReminderExecution>();
   constructor(
     private readonly repository: Pick<ReminderRepository, "findByKey" | "claim" | "finish">,
     private readonly getEvent: (calendarId: string, eventId: string) => Promise<CalendarEvent | null>,
@@ -32,6 +35,12 @@ export class ReminderService {
     });
   }
 
+  markEventDeleted(calendarId: string, eventId: string): void {
+    for (const [job, execution] of this.executions) {
+      if (job.calendarId === calendarId && job.eventId === eventId) execution.deleted = true;
+    }
+  }
+
   async execute(job: ReminderJob, reconcile?: (event: CalendarEvent | null) => void): Promise<void> {
     const scheduledAt = Date.parse(job.scheduledAt);
     if (this.clock() < scheduledAt) return;
@@ -42,6 +51,17 @@ export class ReminderService {
       return;
     }
 
+    const execution = { deleted: false };
+    this.executions.set(job, execution);
+    try {
+      await this.executeClaimed(job, record.id, scheduledAt, execution, reconcile);
+    } finally {
+      this.executions.delete(job);
+    }
+  }
+
+  private async executeClaimed(job: ReminderJob, recordId: string, scheduledAt: number, execution: ReminderExecution,
+    reconcile?: (event: CalendarEvent | null) => void): Promise<void> {
     let event: CalendarEvent | null;
     try {
       event = await this.getEvent(job.calendarId, job.eventId);
@@ -49,20 +69,27 @@ export class ReminderService {
         throw new Error("Unexpected Calendar event identity.");
       }
     } catch {
-      this.repository.finish(record.id, { status: "FAILED", errorCode: "CALENDAR_LOOKUP_FAILED" });
+      this.repository.finish(recordId, execution.deleted
+        ? { status: "CANCELLED", errorCode: "EVENT_NOT_FOUND" }
+        : { status: "FAILED", errorCode: "CALENDAR_LOOKUP_FAILED" });
+      return;
+    }
+    if (execution.deleted) {
+      this.repository.finish(recordId, { status: "CANCELLED", errorCode: "EVENT_NOT_FOUND" });
       return;
     }
     if (event && eligible(event) && parseTimestamp(event.startTime) === Date.parse(job.eventStartTime)) {
-      this.repository.finish(record.id, await this.deliver(job, record.id, event, scheduledAt));
+      this.repository.finish(recordId, await this.deliver(job, recordId, event, scheduledAt, execution));
       return;
     }
     const invalid = !event ? "EVENT_NOT_FOUND" : eligible(event) ? "EVENT_CHANGED" : "EVENT_INELIGIBLE";
-    this.repository.finish(record.id, { status: "CANCELLED", errorCode: invalid });
+    this.repository.finish(recordId, { status: "CANCELLED", errorCode: invalid });
     reconcile?.(event);
   }
 
   private async deliver(
     job: ReminderJob, recordId: string, event: CalendarEvent & { channelId: string }, scheduledAt: number,
+    execution: ReminderExecution,
   ): Promise<ReminderDelivery> {
     const tooLate = () => this.clock() - scheduledAt > executionGraceMs;
     if (tooLate()) return { status: "CANCELLED", errorCode: "MISSED_DEADLINE" };
@@ -76,6 +103,7 @@ export class ReminderService {
     } catch {
       return { status: "FAILED", errorCode: "REMINDER_FORMAT_FAILED" };
     }
+    if (execution.deleted) return { status: "CANCELLED", errorCode: "EVENT_NOT_FOUND" };
     if (tooLate()) return { status: "CANCELLED", errorCode: "MISSED_DEADLINE" };
     try {
       const nonce = Buffer.from(recordId.replaceAll("-", ""), "hex").toString("base64url");

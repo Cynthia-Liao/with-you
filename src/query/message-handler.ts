@@ -10,13 +10,18 @@ type Notify = (content: string, controls?: ConfirmationControls) => Promise<void
 export type HandleMessage = (message: MessageInput, notify: Notify) => Promise<void>;
 export type HandleInteraction = (command: ButtonCommand, notify: Notify) => Promise<void>;
 
+export function controlsFor(context: ResponseContext): ConfirmationControls | undefined {
+  if (context.type === "switch_result") return controlsFor(context.response);
+  if (context.type === "delete_ready" || context.type === "switch_prompt") return context.controls;
+  if (context.type === "draft_ready") return { actionId: context.actionId, version: context.version };
+  return undefined;
+}
+
 async function reply(context: ResponseContext, generator: Pick<ResponseGenerator, "generate">, notify: Notify): Promise<void> {
   const content = await generator.generate(context);
-  if (context.type === "draft_ready") {
-    await notify(content, { actionId: context.actionId, version: context.version });
-  } else {
-    await notify(content);
-  }
+  const controls = controlsFor(context);
+  if (controls) await notify(content, controls);
+  else await notify(content);
 }
 
 export function createMessageHandler(

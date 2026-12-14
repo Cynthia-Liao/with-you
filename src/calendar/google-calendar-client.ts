@@ -2,13 +2,13 @@ import { google, type calendar_v3 } from "googleapis";
 import type { CalendarConfig } from "./config";
 import { CalendarError, CalendarWriteError } from "./errors";
 import { allowsEventWrites, loadCalendarAuth } from "./oauth";
-import type { TimeRange } from "./types";
+import type { DeleteEventInput, DeleteEventResult, TimeRange } from "./types";
 import { validateTimeRange } from "./time";
 
 export class GoogleCalendarClient {
   constructor(
     private readonly events: Pick<calendar_v3.Resource$Events, "list"> &
-      Partial<Pick<calendar_v3.Resource$Events, "insert" | "get">>,
+      Partial<Pick<calendar_v3.Resource$Events, "insert" | "get" | "delete">>,
     private readonly freebusy?: Pick<calendar_v3.Resource$Freebusy, "query">,
     private readonly writeAuthorized = true,
   ) {}
@@ -38,17 +38,43 @@ export class GoogleCalendarClient {
     }
   }
 
-  async getEvent(calendarId: string, eventId: string, confirmCalendarAccess = false): Promise<calendar_v3.Schema$Event | null> {
+  async deleteEvent(input: DeleteEventInput): Promise<DeleteEventResult> {
+    if (!this.writeAuthorized) throw new CalendarWriteError("AUTH_REJECTED");
+    if (!this.events.delete) throw new CalendarWriteError("WRITE_REJECTED");
+    try {
+      await this.events.delete({ calendarId: input.calendarId, eventId: input.eventId }, {
+        headers: { "If-Match": input.etag }, retry: false,
+      });
+      return "deleted";
+    } catch (error) {
+      const status = statusOf(error);
+      if (status === 412) return "changed";
+      if (status === 404 || status === 410) return "check_absence";
+      const failure = calendarRequestError(error);
+      if (failure.code === "AUTH" || (status === 403 && !failure.retryable)) throw new CalendarWriteError("AUTH_REJECTED");
+      if (status !== undefined && status >= 400 && status < 500 && status !== 408) {
+        throw new CalendarWriteError("WRITE_REJECTED");
+      }
+      throw new CalendarWriteError("WRITE_UNKNOWN");
+    }
+  }
+
+  async getEvent(calendarId: string, eventId: string, confirmCalendarAccess: boolean | "write" = false): Promise<calendar_v3.Schema$Event | null> {
     if (!this.events.get) throw new CalendarError("API", "Google Calendar event lookup is unavailable.");
     try {
       const { data } = await this.events.get({ calendarId, eventId, timeZone: "UTC" });
       return data;
     } catch (error) {
       const status = statusOf(error);
-      if (status === 404 && confirmCalendarAccess) {
+      if ((status === 404 && confirmCalendarAccess) || (status === 410 && confirmCalendarAccess === "write")) {
         // Google can also return 404 when access to the calendar itself was lost.
         try {
-          await this.events.list({ calendarId, maxResults: 1, fields: "kind" });
+          const { data } = await this.events.list({
+            calendarId, maxResults: 1, fields: confirmCalendarAccess === "write" ? "accessRole" : "kind",
+          });
+          if (confirmCalendarAccess === "write" && data.accessRole !== "writer" && data.accessRole !== "owner") {
+            throw new CalendarError("AUTH", "Full event access is required to verify the delete target is absent.");
+          }
         } catch (accessError) {
           throw calendarRequestError(accessError);
         }

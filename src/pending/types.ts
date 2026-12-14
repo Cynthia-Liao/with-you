@@ -1,4 +1,4 @@
-import type { CalendarEvent, TimeRange } from "../calendar/types";
+import type { DeleteEventSummary, TimeRange } from "../calendar/types";
 
 export const waitingStatuses = ["COLLECTING", "AWAITING_SELECTION", "AWAITING_CONFIRMATION"] as const;
 export const activeStatuses = [...waitingStatuses, "EXECUTING"] as const;
@@ -37,8 +37,10 @@ export interface CreateTimeHints {
 export interface DeleteEventPayload {
   searchKeyword?: string;
   searchTimeRange?: TimeRange;
-  candidateEvents?: CalendarEvent[];
+  pendingSearchTime?: Pick<CreateTimeHints, "startTime" | "endTime" | "dayPeriod"> & { localDate?: string; endDate?: string };
+  candidateEvents?: DeleteEventSummary[];
   targetEventId?: string;
+  target?: DeleteEventSummary;
 }
 
 export type ActionDraft =
@@ -56,6 +58,7 @@ export interface PendingActionBase {
   expiresAt: string | null;
   finishedAt: string | null;
   executionResult: JsonObject | null;
+  pendingSwitch?: { draft: ActionDraft; requestedAt: string; question?: string };
 }
 
 export type PendingAction = PendingActionBase & ActionDraft;

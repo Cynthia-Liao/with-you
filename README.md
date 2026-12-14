@@ -230,3 +230,19 @@ SQLite 中尚未到期的 `PENDING` 有效紀錄會重新註冊缺少的記憶�
 2. 在第一次提醒前關閉並重啟 Bot，確認兩個提醒各只發一次。另建 `[T08 TEST B]`，讓 Bot 在開始前十分鐘的提醒時間離線，於開始前重啟。核對只發開始提醒，SQLite 中已錯過的提醒是 `CANCELLED`／`MISSED_DEADLINE`。
 3. 在 Google Calendar 網頁修改另一筆測試事件的名稱及開始時間，重啟 Bot 或等下一次同步。可在測試環境將 `REMINDER_SYNC_TIME` 設為幾分鐘後，以便觀察每日同步。核對舊時間沒有提醒，新時間用更新後的名稱發送。再手動刪除另一筆測試事件，核對沒有舊提醒。手動建立且沒有 Bot 標記的事件也應無提醒。
 4. 測完手動清理 `[T08 TEST ...]` 事件並恢復同步設定。自動化測試使用 `npm run test:reminder`、`npm run typecheck` 與 `npm test`。
+
+## T09 刪除行程與切換操作
+
+透過自然語言指定單筆有明確起訖時間的非重複行程。Bot 會列出候選或顯示確認摘要，取得確認後才會寫入 Google Calendar。沒有指定日期時，使用 `APP_TIMEZONE` 的今天午夜至第八天午夜，涵蓋今天和未來七個完整日曆日。指定日期與時段優先，相同關鍵字可透過候選編號、名稱或時間選擇。只要發現事件版本變更，就需確認最新摘要。Google Calendar 以 ETag 的 `If-Match` 條件限制刪除。[Google Calendar 版本驗證](https://developers.google.com/workspace/calendar/api/guides/version-resources)
+
+### 真實服務端到端測試步驟
+
+1. 使用私人 Discord 測試伺服器與專用測試日曆。依 T03 與 T06 準備 Gemini、Discord 及 Google OAuth 事件寫入權限。確認 `GOOGLE_CALENDAR_ID` 指向測試日曆，`SQLITE_DATABASE_PATH` 是獨立測試檔。執行 `npm run build`、必要時執行 `npm run calendar:authorize`，再執行 `npm start`。等 Bot 就緒後用授權帳號輸入 `!smoke`，確認同頻道回覆。
+2. **先專門建立測試事件。** 在測試日曆手動新增明天不同時段的 `[T09 TEST A] Paper`、`[T09 TEST B] Paper`。另建第八天的 `[T09 TEST C] Paper`，以及測試用全天與週期事件。用 Google Calendar 網頁或 `npm run calendar:list -- <start> <end>` 核對事件名稱、時區與起訖。
+3. 在 Discord 詢問「刪除 T09 TEST」，驗證預設範圍內只出現符合支援條件的事件，排序與 Google Calendar 一致，並且 Calendar 尚未變更。回覆「第二個」後核對最新摘要，只在確定顯示專門建立的測試事件時送出「確認刪除」。到 Calendar 確認只有 B 消失。再試一個不存在的唯一關鍵字，核對回覆列出搜尋範圍並請求其他條件。指定 C 的確切日期，確認它可以被找到。
+4. 對仍存在的測試事件開啟刪除確認後，先按「取消操作」，確認日曆沒有變更。重開確認，在 Google Calendar 網頁修改該測試事件名稱或時間，再按舊摘要的「確認刪除」。核對 Bot 顯示最新摘要、舊按鈕不能執行、事件仍存在。只在新摘要顯示該測試事件時點「確認刪除」。另可於確認前手動移除一筆測試事件，確認 Bot 回覆已不存在。等待五分鐘的另一組按鈕應失效。可從另一個帳號或頻道驗證操作不被執行。
+5. 用 Bot 在測試日曆建立開始時間距現在至少 15 分鐘的 `[T09 TEST REMINDER]`，另建一筆不同時段的 `[T09 TEST CONTROL]`。等前者的開始前十分鐘提醒已送出，再確認刪除前者。驗證開始當下未收到該事件提醒，控制事件的提醒仍照常送達。使用 SQLite 檢視器核對前者的已發送紀錄為 `SENT`，待發紀錄為 `CANCELLED`。手動建立的測試事件沒有提醒，刪除時仍應完整成功。
+6. 先開啟一筆測試新增草稿，再問「明天有什麼行程？」並確認草稿仍可繼續。接著提出刪除仍存在的測試事件，測試「繼續原操作」和「取消原操作並切換」兩個選項。切換後核對原草稿的按鈕失效、新請求不需重打、新操作仍另外詢問確認。也可從一筆待確認的刪除操作切換至新增。以 SQLite 檢視器核對該使用者最多一筆 `finished_at IS NULL` 紀錄。
+7. 只清理本次專門建立的 `[T09 TEST ...]` 事件。網路中斷、條件式刪除回應與重啟查證的可重現情境由自動測試模擬，使用 `npm run test:delete` 執行。使用 `npm test` 驗證整套功能。
+
+刪除結果不明時，啟動恢復只查原 Calendar ID 與 Event ID。已查證不存在時清理提醒，仍有原版本且無法判定結果時保留 `EXECUTING`，也會維持該使用者唯一的 Active Action。已確認刪除而提醒清理不完整時，T08 的啟動與每日同步會再次校正。已經提交給 Discord 的通知仍可能送達。

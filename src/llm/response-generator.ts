@@ -1,6 +1,6 @@
 import { Temporal } from "@js-temporal/polyfill";
-import type { TimeRange } from "../calendar/types";
-import type { CreateResponse, ResponseContext } from "../query/types";
+import type { DeleteEventSummary, TimeRange } from "../calendar/types";
+import type { CreateResponse, DeleteResponse, ResponseContext } from "../query/types";
 import type { ReminderSyncResult } from "../reminder/types";
 import type { LlmClient, LlmRequestOptions } from "./client";
 import { reminderPrompt, responsePrompt } from "./response-prompt";
@@ -37,6 +37,19 @@ export class ResponseGenerator {
         return context.authorization
           ? "Google Calendar 拒絕新增。請確認日曆寫入權限並執行 npm run calendar:authorize 重新授權，再重啟 Bot。"
           : "Google Calendar 拒絕新增，這次沒有建立行程。";
+      case "delete_empty":
+      case "delete_candidates":
+      case "delete_ready":
+      case "delete_result":
+      case "delete_notice":
+        return renderDelete(context);
+      case "switch_prompt":
+        return `目前有一筆待處理的${actionName[context.from]}操作。要繼續原操作，或取消原操作並切換到新的${actionName[context.to]}請求？`;
+      case "switch_executing":
+        return "目前的操作正在執行或等待查證，請等這筆操作結束後再切換。";
+      case "switch_result":
+        return [context.switched ? "已取消原操作，接著處理新的請求。" : "已取消切換，繼續原操作。",
+          await this.generate(context.response)].join("\n");
       case "confirmation_notice":
         return confirmationNotices[context.reason];
       default:
@@ -103,7 +116,7 @@ const draftNotices: Record<Extract<CreateResponse, { type: "draft_notice" }>["re
   blocked: "目前已有一筆進行中的操作。請先處理或取消，再提出新的要求。",
   other_channel: "目前的操作在另一個頻道開始。請回到來源頻道處理或取消。",
   stale: "草稿或候選已變更，請根據最新內容再回覆一次。",
-  inactive: "目前沒有可繼續的行程草稿。你可以重新提出新增需求。",
+  inactive: "目前沒有可繼續的行程草稿。你可以重新提出需求。",
   confirmation_only: "已保留待確認草稿。這一階段只準備草稿，行事曆沒有新增事件。",
 };
 
@@ -113,6 +126,46 @@ const confirmationNotices = {
   unknown: "這筆行程的新增結果仍待查證。程式會保留這筆操作，避免重複建立。",
   conflict: "新增前發現新的時間衝突，而且目前無法取得候選。請提供新的時間或搜尋範圍。",
 } as const;
+
+const actionName = { create: "新增", delete: "刪除" } as const;
+
+const deleteNotices: Record<Extract<DeleteResponse, { type: "delete_notice" }>["reason"], string> = {
+  unsupported: "一次可刪除一筆有明確起訖時間的非重複行程，請指定一筆符合條件的行程。",
+  invalid_selection: "請從最新的候選清單指定一個編號，或提供足以辨識一筆行程的名稱或時間。",
+  ineligible: "這筆行程目前不符合可刪除的條件。請提供其他日期或關鍵字。",
+  absent: "這筆候選行程已不存在。請提供其他日期或關鍵字。",
+  refresh_unavailable: "Google Calendar 已拒絕依原版本刪除。目前無法取得最新內容，Bot 會在重新啟動時再查證。",
+  failed: "Google Calendar 拒絕刪除，這次未刪除行程。",
+  authorization: "Google Calendar 拒絕刪除。請檢查日曆寫入權限與 OAuth 授權。",
+  unknown: "這筆行程的刪除結果仍待查證。Bot 會保留原目標，重新啟動時再查證。",
+  already_handled: "這筆刪除操作已處理，無須再次確認。",
+};
+
+function renderDelete(response: DeleteResponse): string {
+  switch (response.type) {
+    case "delete_notice":
+      return deleteNotices[response.reason];
+    case "delete_empty":
+      return `已搜尋 ${readableRange(response.range, response.timezone)}（截至時間不含），沒有符合條件的定時行程。可以提供其他日期或關鍵字嗎？`;
+    case "delete_candidates":
+      return [`找到多筆可刪除的行程（版本 ${response.version}）`,
+        ...response.events.map((event, index) => `${index + 1}. ${eventDetails(event, response.timezone)}`),
+        "請回覆要選擇的編號，例如「第二個」，或提供足以辨識該行程的名稱與時間。"].join("\n");
+    case "delete_ready":
+      return [response.changed ? "行程版本已變更，請重新確認目前的行程內容。" : "請確認是否刪除以下行程。",
+        eventDetails(response.event, response.timezone), `可回覆「確認刪除，版本 ${response.controls.version}」。`].join("\n");
+    case "delete_result": {
+      const opening = response.outcome === "deleted" ? "已刪除行程。" : response.outcome === "already_absent"
+        ? "查到這筆行程已不存在。" : "查證後確認這筆行程已不存在，無法判定是哪次操作刪除。";
+      return [opening, eventDetails(response.event, response.timezone),
+        ...(response.cleanupFailed ? ["提醒清理尚未完成，後續同步會再處理。"] : [])].join("\n");
+    }
+  }
+}
+
+function eventDetails(event: DeleteEventSummary, timezone: string): string {
+  return `「${literalTitle(event.title)}」｜${readableRange({ start: event.startTime, end: event.endTime }, timezone)}`;
+}
 
 function renderDraft(response: CreateResponse): string {
   switch (response.type) {

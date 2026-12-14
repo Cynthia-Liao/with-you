@@ -1,4 +1,4 @@
-import type { CalendarEvent, TimeRange } from "../calendar/types";
+import type { CalendarEvent, DeleteEventSummary, TimeRange } from "../calendar/types";
 import type { ActiveStatus, PendingAction } from "../pending/types";
 import type { ReminderSyncResult, ReminderType } from "../reminder/types";
 import type { CreateIntent, DraftFields } from "./create-input";
@@ -15,23 +15,46 @@ export interface ParserInput {
   currentMessage: string;
   now: string;
   timezone: string;
-  activePendingAction?: { actionType: PendingAction["actionType"]; status: ActiveStatus };
+  activePendingAction?: { actionType: PendingAction["actionType"]; status: ActiveStatus; switchTo?: PendingAction["actionType"] };
 }
 
 export interface ConfirmationControls {
   actionId: string;
   version: number;
+  kind?: "create" | "delete" | "switch";
 }
 
 export interface ButtonCommand extends ConfirmationControls {
   userId: string;
   channelId: string;
-  operation: "confirm" | "cancel";
+  operation: "confirm" | "cancel" | "keep" | "switch";
 }
+
+export const deleteIntents = ["delete_event", "update_delete", "select_event"] as const;
+export const switchIntents = ["keep_operation", "switch_operation"] as const;
+
+export interface DeleteCommand {
+  intent: typeof deleteIntents[number];
+  relationship: "new" | "current";
+  dateText: string;
+  fields: {
+    keyword?: string;
+    startTime?: string;
+    endTime?: string;
+    endDateText?: string;
+    dayPeriod?: "上午" | "下午";
+    selectionText?: string;
+    versionText?: string;
+  };
+}
+
+export type CreateCommand = { intent: CreateIntent; relationship: "new" | "current"; dateText: string; fields: DraftFields };
 
 export type ParserOutput =
   | { intent: "query_events"; range: TimeRange }
-  | { intent: CreateIntent; relationship: "new" | "current"; dateText: string; fields: DraftFields }
+  | CreateCommand
+  | DeleteCommand
+  | { intent: typeof switchIntents[number] | "unsupported_delete" }
   | { intent: "needs_clarification" | "unsupported" | "unclear" };
 
 export type CreateResponse =
@@ -47,9 +70,21 @@ export type ConfirmationResponse =
   | { type: "event_write_failed"; authorization: boolean }
   | { type: "confirmation_notice"; reason: "invalid" | "already_completed" | "unknown" | "conflict" };
 
+export type DeleteResponse =
+  | { type: "delete_empty"; range: TimeRange; timezone: string }
+  | { type: "delete_candidates"; events: DeleteEventSummary[]; version: number; timezone: string }
+  | { type: "delete_ready"; event: DeleteEventSummary; changed?: boolean; controls: ConfirmationControls; timezone: string }
+  | { type: "delete_result"; outcome: "deleted" | "already_absent" | "verified_absent"; event: DeleteEventSummary; cleanupFailed: boolean; timezone: string }
+  | { type: "delete_notice"; reason: "unsupported" | "invalid_selection" | "ineligible" | "absent" | "refresh_unavailable" |
+      "failed" | "authorization" | "unknown" | "already_handled" };
+
 export type ResponseContext =
   | CreateResponse
   | ConfirmationResponse
+  | DeleteResponse
+  | { type: "switch_prompt"; from: PendingAction["actionType"]; to: PendingAction["actionType"]; controls: ConfirmationControls }
+  | { type: "switch_executing" }
+  | { type: "switch_result"; switched: boolean; response: ResponseContext }
   | { type: "query_result"; range: TimeRange; timezone: string; events: CalendarEvent[] }
   | { type: "reminder"; title: string; startTime: string; reminderType: ReminderType; minutesUntilStart: number; timezone: string }
   | { type: "clarification"; reason: "date" | "intent" }

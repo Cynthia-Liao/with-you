@@ -20,7 +20,7 @@ export class ReminderSync {
     private readonly repository: Pick<ReminderRepository, "savePending" | "setRegistrationError" |
       "findPending" | "cancelPending" | "reopenIfInvalidated">,
     private readonly scheduler: Pick<Scheduler, "schedule" | "cancel" | "has">,
-    private readonly service: Pick<ReminderService, "plan" | "execute">,
+    private readonly service: Pick<ReminderService, "plan" | "execute"> & Partial<Pick<ReminderService, "markEventDeleted">>,
     private readonly clock = Date.now,
   ) {}
 
@@ -29,6 +29,11 @@ export class ReminderSync {
     return result.outcome === "COMPLETE" && !result.records.length && event.createdBy === eventSource.createdBy
       ? { outcome: "PARTIAL", records: [], errorCode: "EVENT_INELIGIBLE" }
       : result;
+  }
+
+  removeEventJobs(calendarId: string, eventId: string): ReminderSyncResult {
+    this.service.markEventDeleted?.(calendarId, eventId);
+    return this.syncVerifiedEvent(calendarId, eventId, null);
   }
 
   syncRange(calendar: SyncCalendar, range: TimeRange): Promise<RangeSyncResult> {
@@ -94,20 +99,26 @@ export class ReminderSync {
   private reconcile(calendarId: string, eventId: string, event: CalendarEvent | null): ReminderSyncResult {
     const plan = event ? this.service.plan(event) : [];
     const activeKeys = new Set(plan.map(({ job }) => job.key));
+    let pending;
     try {
-      const pending = retryOnce(() => this.repository.findPending(calendarId, eventId), isBusy);
-      for (const record of pending) {
-        const key = reminderJobKey(record);
-        if (!activeKeys.has(key)) {
-          const code = !event ? "EVENT_NOT_FOUND" : !plan.length ? "EVENT_INELIGIBLE" : "EVENT_CHANGED";
-          this.cancel(record, code);
-        } else {
-          this.cancelIfMissed(record);
-        }
-      }
+      pending = retryOnce(() => this.repository.findPending(calendarId, eventId), isBusy);
     } catch {
       return { outcome: "PARTIAL", records: [], errorCode: "REMINDER_STORAGE_FAILED" };
     }
+    let cancellationFailed = false;
+    for (const record of pending) {
+      try {
+        if (activeKeys.has(reminderJobKey(record))) {
+          this.cancelIfMissed(record);
+        } else {
+          const code = !event ? "EVENT_NOT_FOUND" : !plan.length ? "EVENT_INELIGIBLE" : "EVENT_CHANGED";
+          this.cancel(record, code);
+        }
+      } catch {
+        cancellationFailed = true;
+      }
+    }
+    if (cancellationFailed) return { outcome: "PARTIAL", records: [], errorCode: "REMINDER_CANCELLATION_FAILED" };
 
     const records = plan.map(({ job, past }): ReminderRegistration => past
       ? { reminderType: job.reminderType, status: "SKIPPED_PAST", recordId: null, errorCode: null }
@@ -125,9 +136,9 @@ export class ReminderSync {
   }
 
   private cancel(record: ReminderRecord, code: string): void {
-    if (retryOnce(() => this.repository.cancelPending(record.id, code), isBusy)) {
-      this.scheduler.cancel(reminderJobKey(record));
-    }
+    // Keep the record retryable if job cancellation fails.
+    retryOnce(() => this.scheduler.cancel(reminderJobKey(record)), (error) => !(error instanceof SchedulerStateError));
+    retryOnce(() => this.repository.cancelPending(record.id, code), isBusy);
   }
 
   private register(job: ReminderJob): ReminderRegistration {

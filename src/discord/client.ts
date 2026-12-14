@@ -41,7 +41,7 @@ export function registerInteractionListener(client: Client, allowedUserId: strin
 
     try {
       await interaction.deferReply();
-      await handleInteraction({ ...button, userId: interaction.user.id, channelId: interaction.channelId },
+      await handleInteraction({ ...button, kind: button.kind ?? "create", userId: interaction.user.id, channelId: interaction.channelId },
         async (content, controls) => {
           const [first, ...remaining] = buildNotification(content, controls);
           await interaction.editReply(first);

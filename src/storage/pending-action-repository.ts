@@ -28,9 +28,15 @@ export class PendingActionRepository {
     ).map(toPendingAction);
   }
 
+  findExecutingDeletes(): PendingAction[] {
+    return this.database.all(
+      "SELECT * FROM pending_actions WHERE action_type = 'delete' AND status = 'EXECUTING' ORDER BY updated_at, id",
+    ).map(toPendingAction);
+  }
+
   // Insert when no version is supplied. On update, compare and advance the stored version atomically.
   save(action: PendingAction, expectedVersion?: number): boolean {
-    const payload = JSON.stringify(action.payload);
+    const payload = JSON.stringify({ ...action.payload, pendingSwitch: action.pendingSwitch });
     const result = action.executionResult === null ? null : JSON.stringify(action.executionResult);
     if (expectedVersion === undefined) {
       return this.database.run(`
@@ -56,7 +62,9 @@ export class PendingActionRepository {
 }
 
 function toPendingAction(row: Record<string, SQLOutputValue>): PendingAction {
+  const { pendingSwitch, ...payload } = JSON.parse(row.payload as string);
   const base = {
+    ...(pendingSwitch && { pendingSwitch }),
     id: row.id as string,
     userId: row.user_id as string,
     channelId: row.channel_id as string,
@@ -69,6 +77,6 @@ function toPendingAction(row: Record<string, SQLOutputValue>): PendingAction {
     executionResult: row.execution_result === null ? null : JSON.parse(row.execution_result as string),
   };
   return row.action_type === "create"
-    ? { ...base, actionType: "create", payload: JSON.parse(row.payload as string) }
-    : { ...base, actionType: "delete", payload: JSON.parse(row.payload as string) };
+    ? { ...base, actionType: "create", payload }
+    : { ...base, actionType: "delete", payload };
 }
