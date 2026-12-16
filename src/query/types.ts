@@ -60,7 +60,7 @@ export type ParserOutput =
   | CreateCommand
   | DeleteCommand
   | { intent: typeof switchIntents[number] | "unsupported_delete" }
-  | { intent: "needs_clarification" | "unsupported" | "unclear" };
+  | { intent: "needs_clarification" | "unsupported" | "unclear" | "casual_chat" };
 
 export type CreateResponse =
   | { type: "draft_missing"; fields: string[]; knownStart?: { time: string; timezone: string } }
@@ -91,6 +91,7 @@ export type ResponseContext =
   | { type: "switch_executing" }
   | { type: "switch_result"; switched: boolean; response: ResponseContext }
   | { type: "pending_expired" }
+  | { type: "casual_chat"; currentMessage: string }
   | { type: "query_result"; range: TimeRange; timezone: string; events: CalendarEvent[] }
   | { type: "reminder"; title: string; startTime: string; reminderType: ReminderType; minutesUntilStart: number; timezone: string }
   | { type: "clarification"; reason: "date" | "intent" }

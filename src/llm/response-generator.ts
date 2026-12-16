@@ -7,7 +7,7 @@ import { draftQuestionText } from "./response-style";
 import { deleteOutcome, eventDetails, literalTitle, readableDuration, reminderSummary, reminderTitle } from "./response-facts";
 import { ResponseTime } from "./response-time";
 import { inspectModelReply, responsePlan } from "./response-plan";
-import { responsePrompt, strictResponsePrompt } from "./response-prompt";
+import { casualChatPrompt, responsePrompt, strictResponsePrompt } from "./response-prompt";
 
 export interface ResponseAudience {
   userId?: string;
@@ -41,14 +41,16 @@ export class ResponseGenerator {
     if (!this.client || !this.model || !plan) return { content: fallback, source: "fixed" };
 
     const persona = this.resolvePersona(audience?.userId);
-    const prompt = [this.validateContent ? strictResponsePrompt : responsePrompt, assemblePersonaPrompt(persona)].join("\n\n");
+    const validateContent = this.validateContent && context.type !== "casual_chat";
+    const prompt = [validateContent ? strictResponsePrompt : responsePrompt,
+      ...(context.type === "casual_chat" ? [casualChatPrompt] : []), assemblePersonaPrompt(persona)].join("\n\n");
     const schema = {
       type: "object", properties: { response: { type: "string" } },
       required: ["response"], additionalProperties: false,
     };
-    const summary = !this.validateContent && hasOperationSummary(context);
+    const summary = !validateContent && hasOperationSummary(context);
     const guidance = { communicativeIntent: plan.communicativeIntent, allowedNextActions: plan.allowedNextActions };
-    const input = this.validateContent ? {
+    const input = validateContent ? {
       scenario: context.type, verifiedState: plan.state, ...guidance,
       references: Object.fromEntries(Object.entries(plan.facts).map(([key, { description }]) => [`{{${key}}}`, description])),
     } : {
@@ -57,6 +59,7 @@ export class ResponseGenerator {
         facts: Object.fromEntries(Object.entries(plan.facts).map(([key, { value }]) => [key, value])),
       },
       context: { ...("timezone" in context && { timezone: context.timezone }),
+        ...(context.type === "casual_chat" && { currentMessage: context.currentMessage }),
         ...(context.type === "query_result" && { detailedQuery: detailed }), operationSummaryIncluded: summary },
       ...guidance,
     };
@@ -73,7 +76,7 @@ export class ResponseGenerator {
         !("response" in result) || typeof result.response !== "string" || !validDiscordText(result.response)) {
       return rejected("basic_output");
     }
-    const checked = this.validateContent ? inspectModelReply(result, plan) : { response: result.response.trim() };
+    const checked = validateContent ? inspectModelReply(result, plan) : { response: result.response.trim() };
     if ("reason" in checked) return rejected(checked.reason);
     const content = summary ? `${fallback}\n\n${checked.response}` : checked.response;
     return validDiscordText(content) ? { content, source: "generated" } : rejected("basic_output");
@@ -104,6 +107,8 @@ function hasOperationSummary(context: ResponseContext): boolean {
 function renderFallback(context: ResponseContext, now: number): string {
   const time = new ResponseTime("timezone" in context ? context.timezone : "Asia/Taipei", now);
   switch (context.type) {
+    case "casual_chat":
+      return "我在。剛剛沒能接上這句，你想聊的話可以再說一次。";
     case "clarification":
       return context.reason === "date" ? "你想查哪一天或哪個日期區間的行程呢？"
         : "你想查行事曆嗎？可以告訴我你想查的日期或日期區間。";
