@@ -13,7 +13,10 @@ export class LlmClient {
   ) {}
 
   async generateJson(model: string, prompt: string, input: object, schema: object, options?: LlmRequestOptions): Promise<unknown> {
-    const response = await this.request(model, prompt, input, schema, options);
+    const response = await this.request(model, prompt, input, {
+      responseMimeType: "application/json",
+      responseJsonSchema: schema,
+    }, options);
     const usage = response.usageMetadata;
     if (usage) {
       console.info("Gemini token usage", {
@@ -29,7 +32,18 @@ export class LlmClient {
     }
   }
 
-  private async request(model: string, prompt: string, input: object, schema: object, options?: LlmRequestOptions) {
+  async generateText(model: string, prompt: string, input: object, options?: LlmRequestOptions): Promise<string | null> {
+    const response = await this.request(model, prompt, input, { responseMimeType: "text/plain" }, options);
+    return response.text ?? null;
+  }
+
+  private async request(
+    model: string,
+    prompt: string,
+    input: object,
+    output: { responseMimeType: string; responseJsonSchema?: object },
+    options?: LlmRequestOptions,
+  ) {
     const timeoutMs = options?.timeoutMs ?? this.timeoutMs;
     const retries = options?.retries ?? 1;
     for (let attempt = 0; ; attempt++) {
@@ -40,8 +54,7 @@ export class LlmClient {
           contents: JSON.stringify(input),
           config: {
             systemInstruction: prompt,
-            responseMimeType: "application/json",
-            responseJsonSchema: schema,
+            ...output,
             abortSignal: signal,
             ...(retries === 0 && { automaticContinuation: false }),
             httpOptions: { timeout: timeoutMs, retryOptions: { attempts: 1 } },
