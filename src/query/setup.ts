@@ -17,7 +17,8 @@ import { ActionSwitchWorkflow } from "./action-switch-workflow";
 import { DeleteEventWorkflow } from "./delete-workflow";
 import { ConfirmationWorkflow } from "./confirmation-workflow";
 import { CreateEventWorkflow } from "./create-workflow";
-import { controlsFor, createInteractionHandler, createMessageHandler, type HandleMessage } from "./message-handler";
+import { controlsFor, createInteractionHandler, createMessageHandler, type HandleInteraction, type HandleMessage } from "./message-handler";
+import type { ConfirmationControls } from "./types";
 import { WorkflowManager } from "./workflow-manager";
 
 export async function setupQueryHandler(
@@ -88,15 +89,34 @@ export async function setupCalendarHandlers(apiKey: string | undefined, env: Nod
     new ActionSwitchWorkflow(pending.allowedUserId, pending.workflow, drafts, deletes);
   const confirmation = pending && drafts &&
     new ConfirmationWorkflow(pending.allowedUserId, pending.repository, pending.workflow, getCalendar, drafts, reminderSync, deletes);
-  const workflow = new WorkflowManager(calendarOperations, drafts, confirmation, deletes, switching);
+  // V1 accepts only one Discord user and one active action. Keep that user's latest delivered controls.
+  let presented: { controls: ConfirmationControls; at: number } | undefined;
+  const delivered = (controls?: ConfirmationControls) => {
+    if (controls) presented = { controls, at: Date.now() };
+  };
+  const workflow = new WorkflowManager(calendarOperations, drafts, confirmation, deletes, switching, (action, receivedAt) =>
+    !!presented && action.id === presented.controls.actionId && action.version === presented.controls.version &&
+    Date.parse(receivedAt) >= presented.at);
   const recoverOperations = () => confirmation?.recover(timezone, async (action, context) => {
-    if (notifyChannel) await notifyChannel(action.channelId, await generator.generate(context), undefined, controlsFor(context));
+    if (!notifyChannel) return;
+    const controls = controlsFor(context);
+    await notifyChannel(action.channelId, await generator.generate(context), undefined, controls);
+    delivered(controls);
   });
+  const handleMessage = client && parserModel
+    ? createMessageHandler(timezone, new LlmParser(client, parserModel), workflow, generator, pending?.repository)
+    : undefined;
+  const handleInteraction = createInteractionHandler(timezone, workflow, generator);
+  const trackReply = (notify: Parameters<HandleMessage>[1]): Parameters<HandleMessage>[1] => async (content, controls) => {
+    await notify(content, controls);
+    delivered(controls);
+  };
+  const messageWithDelivery: HandleMessage | undefined = handleMessage &&
+    ((message, notify) => handleMessage(message, trackReply(notify)));
+  const interactionWithDelivery: HandleInteraction = (command, notify) => handleInteraction(command, trackReply(notify));
   return {
-    handleMessage: client && parserModel
-      ? createMessageHandler(timezone, new LlmParser(client, parserModel), workflow, generator, pending?.repository)
-      : undefined,
-    handleInteraction: createInteractionHandler(timezone, workflow, generator),
+    handleMessage: messageWithDelivery,
+    handleInteraction: interactionWithDelivery,
     connectReminders(notify: ChannelNotifier) { notifyChannel = notify; },
     async closeReminders() {
       synchronization?.stop();

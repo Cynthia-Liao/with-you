@@ -212,6 +212,19 @@ test("模型誤判否定、混合修改、舊版或尚未顯示的未來版本�
   assert.equal(app.insert.mock.callCount(), 0);
 });
 
+test("早於最新新增摘要的文字確認無法授權寫入", async (t) => {
+  const app = fixture(t);
+  await app.run(exact);
+  app.advance(1_000);
+  const update = { intent: "update_draft", dateText: "", fields: { title: "新版行程" }, relationship: "current" };
+  const latest = await app.run(update);
+  assert.equal(latest.type, "draft_ready");
+  assert.equal((await app.run(confirm, "確認新增")).reason, "invalid");
+  assert.equal(app.insert.mock.callCount(), 0);
+  assert.equal((await app.button(latest)).type, "event_created");
+  assert.equal(app.insert.mock.callCount(), 1);
+});
+
 test("最新草稿若缺少欄位或仍有歧義，確認不進行外部操作", async (t) => {
   const app = fixture(t);
   for (const payload of [{}, {

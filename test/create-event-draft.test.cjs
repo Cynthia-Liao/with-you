@@ -125,15 +125,15 @@ test("偏好搜尋列出時間排序的連續空檔，允許在其中指定任�
   assert.equal(app.current().payload.candidateSlots, undefined);
 });
 
-test("候選按序號選擇需要目前版本，並保護並行收到的舊草稿", async (t) => {
+test("候選允許直接以序號選擇，仍驗證顯式版本與並行讀取的舊草稿", async (t) => {
   const app = fixture(t);
   await app.run(preference);
   const previous = app.current();
-  assert.equal((await app.run(command("select_slot", { selectionText: "第一個" }))).reason, "invalid_selection");
   const next = await app.run(command("update_draft", { preferredStart: "14:00", preferredEnd: "18:00" }));
   assert.equal((await app.run(command("select_slot", { selectionText: "第一個", versionText: `版本 ${previous.version}` }))).reason, "stale");
   assert.equal((await app.run(command("select_slot", { startTime: "15:00" }), previous)).reason, "stale");
-  const chosen = await app.run(command("select_slot", { selectionText: "第一個", versionText: `版本 ${next.version}` }));
+  assert.ok(next.version > previous.version);
+  const chosen = await app.run(command("select_slot", { selectionText: "第一個" }));
   assert.deepEqual(chosen.range, range("14:00", "16:00"));
 });
 
@@ -263,7 +263,7 @@ test("自然語言 Handler 整合 Parser、Calendar、Pending Action 和確認�
   for (const text of ["幫我安排明天下午兩小時讀 paper", "三點半", "確認"]) {
     await handler({ ...owner, text, receivedAt: now }, send);
   }
-  assert.match(send.mock.calls[0].arguments[0], /可容納 120 分鐘/);
+  assert.match(send.mock.calls[0].arguments[0], /可容納 2 小時/);
   assert.match(send.mock.calls[1].arguments[0], /讀 paper[\s\S]*2026年12月15日 15:30 ～ 17:30/);
   assert.match(send.mock.calls[2].arguments[0], /保留待確認草稿/);
   assert.equal(app.current().status, "AWAITING_CONFIRMATION");
@@ -301,6 +301,17 @@ test("回放 Gemini 新增回應：可從有時長插在中間的原文驗證標
   await assert.rejects(() => inventedTitle.parse({
     currentMessage: "幫我安排明天下午一點讀兩個小時的 paper", now, timezone: zone,
   }), { message: "Calendar draft field lacks original text." });
+});
+
+test("同一句移除已核實的時長後，讀paper 與讀 paper 均為合法標題", async () => {
+  const currentMessage = "幫我安排明天15:00讀120分鐘paper";
+  for (const title of ["讀paper", "讀 paper"]) {
+    const parser = new LlmParser({ async generateJson() {
+      return { intent: "create_event", dateText: "明天", fields: { title, startTime: "15:00", durationText: "120分鐘" } };
+    } }, "parser");
+    const parsed = await parser.parse({ currentMessage, now, timezone: zone });
+    assert.equal(parsed.fields.title, title);
+  }
 });
 
 const controlledCreateCases = [

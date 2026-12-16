@@ -116,9 +116,9 @@ export class CreateEventWorkflow {
     if (action.status !== "AWAITING_SELECTION" || !candidateSlots?.length || !durationMinutes || !date) {
       return notice("invalid_selection");
     }
-    const { selectionText, versionText, startTime } = command.fields;
+    const { selectionText, startTime } = command.fields;
     const ordinal = selectionText && readOrdinal(selectionText);
-    if (selectionText && (!ordinal || !candidateSlots[ordinal - 1] || (!startTime && !versionText))) {
+    if (selectionText && (!ordinal || !candidateSlots[ordinal - 1])) {
       return notice("invalid_selection");
     }
     if (!selectionText && !startTime) return notice("invalid_selection");
