@@ -73,7 +73,7 @@ async function main(caseId: string | undefined): Promise<void> {
         }
       },
     });
-    const generator = new ResponseGenerator(capturedClient, model, { getCurrentPersonaId: () => personaId });
+    const generator = new ResponseGenerator(capturedClient, model, { getCurrentPersonaId: () => personaId }, true);
     const finalResponse = await generator.generate(context, audience);
     let validation = "invalid_json_or_no_text";
     if (runtimeError) validation = "request_failed";

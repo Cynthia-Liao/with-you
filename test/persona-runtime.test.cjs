@@ -4,6 +4,8 @@ const { Client, Events, ChannelType } = require("discord.js");
 const { registerMessageListener, registerInteractionListener } = require("../dist/discord/client");
 const { assemblePersonaPrompt, personaIds } = require("../dist/llm/persona-prompt");
 const { ResponseGenerator } = require("../dist/llm/response-generator");
+const { LlmClient } = require("../dist/llm/client");
+const { buildNotification } = require("../dist/discord/notification-service");
 const { inspectModelReply, responsePlan } = require("../dist/llm/response-plan");
 const { ResponseTime } = require("../dist/llm/response-time");
 const { PersonaPreferenceService } = require("../dist/persona/preference-service");
@@ -56,7 +58,7 @@ function fixture(t, respond) {
   t.after(() => database.close());
   const preferences = new PersonaPreferenceService(new PersonaPreferenceRepository(database));
   const llm = { generateJson: t.mock.fn(respond) };
-  const generator = new ResponseGenerator(llm, "existing-generator-model", preferences);
+  const generator = new ResponseGenerator(llm, "existing-generator-model", preferences, true);
   return { database, preferences, llm, generator };
 }
 
@@ -117,6 +119,69 @@ test("draft_missing uses only the workflow's missing fields for every persona", 
     }
   }
   assert.equal(llm.generateJson.mock.callCount(), 0);
+});
+
+test("default contract sends business facts and accepts free prose, while strict mode still enforces references", async (t) => {
+  const context = { ...cases[1][0], events: [event] };
+  const response = "今晚 19:00 是**拍攝**，要再告訴我時間嗎？";
+  const generateJson = t.mock.fn(async () => ({ response }));
+  const defaults = new ResponseGenerator({ generateJson }, "fixture", { getCurrentPersonaId: () => "gentle_senior" });
+  assert.deepEqual(await defaults.generateWithDetails(context, audience), { content: response, source: "generated" });
+  const [, prompt, input, , options] = generateJson.mock.calls[0].arguments;
+  assert.ok(prompt.endsWith(assemblePersonaPrompt("gentle_senior")));
+  assert.doesNotMatch(prompt, /各使用一次/);
+  assert.match(input.businessResult.facts.event1, /晚上七點.*拍攝/);
+  assert.equal(input.references, undefined);
+  assert.equal(input.context.detailedQuery, false);
+  assert.doesNotMatch(JSON.stringify(input), /test-event|test-calendar|channelId|eventId/);
+  assert.equal(options.retries, 0);
+  const strict = new ResponseGenerator({ generateJson }, "fixture", undefined, true);
+  assert.equal((await strict.generateWithDetails(context, audience)).fallbackReason, "fact_reference");
+  assert.equal(generateJson.mock.callCount(), 2);
+});
+
+test("basic format and API failures use one fallback attempt regardless of content setting", async (t) => {
+  const [context] = cases[0];
+  const fixed = await new ResponseGenerator().generate(context, audience);
+  for (const validateContent of [false, true]) {
+    for (const raw of ['{"response":"   "}', '{"response":3}', '{"response":"可以","extra":true}',
+      JSON.stringify({ response: "甲".repeat(2_001) }), JSON.stringify({ response: "\u0000" }),
+      JSON.stringify({ response: "\uD800" }), "broken JSON", undefined]) {
+      const generateContent = t.mock.fn(async () => {
+        if (raw === undefined) throw { status: 503 };
+        return { text: raw };
+      });
+      const generator = new ResponseGenerator(new LlmClient({ generateContent }), "fixture", undefined, validateContent);
+      assert.deepEqual(await generator.generateWithDetails(context, audience), { content: fixed, source: "fallback",
+        fallbackReason: raw === undefined || raw === "broken JSON" ? "request_or_json" : "basic_output" });
+      assert.equal(generateContent.mock.callCount(), 1);
+    }
+  }
+});
+
+test("unchecked prose cannot replace confirmation controls or the program's operation summary", async (t) => {
+  const generateJson = t.mock.fn(async () => ({ response: "模型補充語句。" }));
+  const generator = new ResponseGenerator({ generateJson }, "fixture");
+  const fixed = new ResponseGenerator();
+  for (const [context] of [cases[5], cases[6], cases[8], cases[9]]) {
+    const result = await generator.generateWithDetails(context, audience);
+    assert.equal(result.content, `${await fixed.generate(context, audience)}\n\n模型補充語句。`);
+    assert.match(result.content, /拍攝/);
+    assert.equal(generateJson.mock.calls.at(-1).arguments[2].context.operationSummaryIncluded, true);
+  }
+  const workflow = { handleParsed: async () => cases[5][0] };
+  const handle = createMessageHandler(timezone, { parse: async () => ({ intent: "create_event" }) }, workflow, generator);
+  await handle({ userId, channelId, messageId: "fixture", text: "拍攝", receivedAt: new Date(now).toISOString() },
+    async (content, control) => {
+      assert.deepEqual(control, { actionId: controls.actionId, version: controls.version });
+      const [notification] = buildNotification(content, control);
+      assert.deepEqual(notification.allowedMentions, { parse: [] });
+      assert.deepEqual(notification.components[0].toJSON().components.map(({ label }) => label), ["確認新增", "取消操作"]);
+    });
+  generateJson.mock.mockImplementationOnce(async () => ({ response: "🙂".repeat(1_000) }));
+  assert.equal((await generator.generateWithDetails(cases[5][0], audience)).fallbackReason, "basic_output");
+  generateJson.mock.mockImplementationOnce(async () => ({ response: "🙂".repeat(1_000) }));
+  assert.equal((await generator.generateWithDetails(cases[0][0], audience)).content.length, 2_000);
 });
 
 test("recoverable candidate replies use one generation while stale and authorization notices remain fixed", async (t) => {

@@ -112,7 +112,7 @@ async function run(live) {
           throw error;
         }
       },
-    }, responseModel, preference);
+    }, responseModel, preference, true);
     const calendar = {
       async listEvents() { trace.calendarReads.push("listEvents"); return []; },
       async checkConflict() { trace.calendarReads.push("checkConflict"); return []; },
@@ -239,7 +239,7 @@ async function sampleContract(kind) {
         }
       },
     });
-    const final = await new ResponseGenerator(client, model, { getCurrentPersonaId: () => persona }).generate(context, audience);
+    const final = await new ResponseGenerator(client, model, { getCurrentPersonaId: () => persona }, true).generate(context, audience);
     let validation = "not_run";
     let fallbackReason = "no_model_text";
     if (providerError) fallbackReason = "request_failed";

@@ -522,9 +522,9 @@ for (const [name, rawTurns, switched] of [
     let turn = 0;
     const requests = t.mock.fn(async ({ model, contents }) => {
       if (model === "parser") return { text: rawTurns[turn] };
-      const { scenario } = JSON.parse(contents);
+      const scenario = JSON.parse(contents).businessResult.type;
       const replies = {
-        query_result: "{{days}}沒有定時行程。",
+        query_result: "明天沒有定時行程。",
         switch_prompt: "要繼續原操作，還是切換到新操作？",
         draft_notice: "這次的操作已經取消了，沒有對行程做更動。",
         draft_missing: "嗯，哥哥在。妳想把哪個行程排進來呢？告訴我日期和時間。",
@@ -571,7 +571,7 @@ for (const [name, rawTurns, switched] of [
     assert.match(replies[5], /取消/);
     assert.equal(requests.mock.calls.filter(({ arguments: [request] }) => request.model === "parser").length, 6);
     assert.equal(requests.mock.calls.some(({ arguments: [request] }) =>
-      JSON.parse(request.contents).scenario === "draft_missing"), false);
+      JSON.parse(request.contents).businessResult?.type === "draft_missing"), false);
     assert.equal(app.list.mock.callCount(), 1);
     assert.equal(app.query.mock.callCount(), 0);
   });

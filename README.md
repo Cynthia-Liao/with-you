@@ -53,6 +53,7 @@ npm run build
 | `GEMINI_API_KEY` | 啟用自然語言入口的 Gemini API key |
 | `GEMINI_PARSER_MODEL` | 意圖解析模型 |
 | `GEMINI_GENERATOR_MODEL` | 查詢與提醒措辭模型 |
+| `RESPONSE_CONTENT_VALIDATION` | Generator 內容驗證。預設 `false`，設為 `true` 並重啟可恢復引用與內容規則。 |
 | `APP_TIMEZONE` | IANA 時區。預設 `Asia/Taipei` |
 | `REMINDER_SYNC_TIME` | 每日同步的本地時間，格式 `HH:mm`，預設 `04:00` |
 | `REMINDER_SYNC_DAYS` | 自同步當下向未來查詢的日數，預設 `7` |

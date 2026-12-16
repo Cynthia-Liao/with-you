@@ -55,7 +55,7 @@ function pipeline(t, { parsed = query("今天"), items = [], listError, generate
     timezone,
     new LlmParser(llm, "parser"),
     new WorkflowManager(new CalendarService(new GoogleCalendarClient({ list }), "test-calendar")),
-    new ResponseGenerator(llm, "generator"),
+    new ResponseGenerator(llm, "generator", undefined, true),
   );
   const notify = t.mock.fn(async () => { sequence.push("notify"); });
   const send = (text) => handle({ userId: allowedUserId, channelId: "channel", messageId: "message", text, receivedAt: now }, notify);
@@ -246,6 +246,7 @@ test("Gemini times out and bounds the total number of attempts", async (t) => {
 });
 
 test("configured handler serializes a structured request with the real SDK over mocked HTTP", async (t) => {
+  const generatorInputs = [];
   const fetch = t.mock.method(globalThis, "fetch", async (input, init) => {
     const request = new Request(input, init);
     const body = await request.json();
@@ -254,16 +255,21 @@ test("configured handler serializes a structured request with the real SDK over 
     assert.equal(body.generationConfig.responseMimeType, "application/json");
     assert.deepEqual(body.generationConfig.responseJsonSchema.required, parser ? ["intent", "dateText"] : ["response"]);
     assert.equal(body.tools, undefined);
+    if (!parser) generatorInputs.push(JSON.parse(body.contents[0].parts[0].text));
     const result = parser ? { intent: "needs_clarification", dateText: "" } : { response: "想查哪一天呢？" };
     return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(result) }] } }] });
   });
-  const handle = await setupQueryHandler("mock-gemini-key", {
-    GEMINI_PARSER_MODEL: "mock-parser", GEMINI_GENERATOR_MODEL: "mock-generator",
-  });
   const notify = t.mock.fn(async () => {});
-  await handle({
-    userId: allowedUserId, channelId: "channel", messageId: "message", text: "幫我看看行事曆", receivedAt: now,
-  }, notify);
-  assert.equal(fetch.mock.callCount(), 2);
-  assert.match(notify.mock.calls[0].arguments[0], /哪一天/);
+  for (const settings of [{}, { RESPONSE_CONTENT_VALIDATION: "true" }]) {
+    const handle = await setupQueryHandler("mock-gemini-key", {
+      GEMINI_PARSER_MODEL: "mock-parser", GEMINI_GENERATOR_MODEL: "mock-generator", ...settings,
+    });
+    await handle({
+      userId: allowedUserId, channelId: "channel", messageId: "message", text: "幫我看看行事曆", receivedAt: now,
+    }, notify);
+    assert.match(notify.mock.calls.at(-1).arguments[0], /哪一天/);
+  }
+  assert.equal(fetch.mock.callCount(), 4);
+  assert.equal(generatorInputs[0].businessResult.type, "clarification");
+  assert.equal(generatorInputs[1].scenario, "clarification");
 });

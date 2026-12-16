@@ -1,42 +1,36 @@
 # T13 正式回覆生成契約
 
-## 責任分工
+## 設定
 
-Workflow 的 `ResponseContext` 仍是業務結果的來源。Generator 將它投影成下列資料，每則合格的回覆用一次 JSON 生成。
+`.env` 的 `RESPONSE_CONTENT_VALIDATION` 預設為 `false`，未設定時也停用內容驗證。改為 `true` 並重啟 Bot 可恢復原本的引用 Prompt 和內容檢查。兩種模式使用同一個已設定的 Generator 模型及 T11 Shared Core、Persona Prompt v0.1。
 
-| 部分 | 內容 |
-| --- | --- |
-| Verified Facts | `verifiedState` 是查證的狀態描述。`references` 是由程式格式化和代入的日期、時間、事件標題、精確清單、不可改寫的已執行結果或提醒狀態。模型只能看見引用的描述，行程原始標題和識別碼留在程式端。 |
-| Communicative Intent | `communicativeIntent` 指定這輪應回答、追問或說明的事項。缺欄位的名稱作為語意提示，使用者不用逐字看到。 |
-| Allowed Next Actions | `allowedNextActions` 提供 Workflow 已經允許的補資料、選擇、確認或重試方式。按鈕、可執行操作及權限由程式決定。 |
-| Natural Expression | 模型用目前人格決定語序、問句與對話節奏。可以自然地說「沒有」「確認」等符合情境的詞。稱呼可省略。 |
+## 生成流程
 
-模型輸出只接受 `response` 字串。必要引用均須出現一次。Generator 不傳 fallback 給模型，也不把 fallback 變成引用。候選清單、詳細查詢與重要結果中的必要精確片段可以由程式呈現。一般簡短查詢可保留名稱和開始時間的摘要。
+| 項目 | 內容驗證啟用 | 內容驗證停用（預設） |
+| --- | --- | --- |
+| 模型輸入 | Workflow 狀態、溝通目的、允許的下一步及引用說明 | 結構化業務結果、可直接使用的事實、脈絡、溝通目的及允許的下一步 |
+| 文字處理 | 驗證引用、次數、內容與情境規則，再代入經確認的事實 | 直接採用合法的回覆文字。Prompt 要求忠實表達結果、勿重問已知資訊、勿虛構資訊或能力 |
+| 重要操作 | 程式代入必要的確認資訊與已查證的操作結果 | 程式先呈現確認資訊或操作結果，再附上模型的補充文字 |
+| 基本檢查與備援 | API 成功、現有 JSON 形狀、非空文字、Discord 格式與長度。內容拒絕也使用原本的固定備援 | API 成功、現有 JSON 形狀、非空文字、Discord 格式與長度。基本檢查失敗時使用原本的固定備援 |
 
-空查詢的日期用引用，缺乏行程的意思由模型說明。空檔只提供時長、候選、查詢範圍或衝突等已知資料，如何邀請選擇交由模型措辭。新增和刪除確認保留事件名稱、日期及起訖，詢問是否執行的句子可以自由組織。取消草稿、查詢或寫入失敗使用對應狀態的語意規則。已執行的新增、刪除或已查證不存在等結果保留必要的確定性文字。
+既有固定路徑繼續直接回覆。包括 `draft_missing`、已失效的確認、授權提示和複合切換結果。`draft_missing` 以 Workflow 回傳的缺項為準，因此缺日期、開始時間和時長仍可在零模型呼叫下處理。原有生成分支每則最多一次請求，零重試。提醒保留三秒逾時。
 
-## 驗證、固定路徑與呼叫數
+確認按鈕與版本由程式建立。Parser、Workflow、Pending Action、Calendar、SQLite、提醒排程及授權採用既有規則。模型只提供回覆文字，沒有操作工具。
 
-- 保留 JSON 形狀、精確引用、輸出安全字元及額外日期時間的檢查。操作用詞按情境驗證。待確認時必須提出相應的確認問題，不能宣稱完成或代替使用者確認。候選與空檔須報告允許的選擇，不能宣稱已預約。
-- 本地規則可拒絕已知矛盾與越界用語，自由文字語意無法靠規則窮盡。超出檢核、JSON 無效或請求失敗時使用既有確定性 fallback。已知事實、原按鈕和權限完整保留。
-- 日常的無效新增時段或無效刪除候選現在各有一次 Generator 請求。已失效的確認、版本過期、執行中狀態、授權或人格指令保留確定性回覆。涉及操作切換及接續結果的複合 `switch_result` 直接呈現原本的確定性結果，避免混寫兩個操作狀態。
-- 正常文字請求最多一次 Parser 與一次 Generator。按鈕請求無 Parser，生成視業務結果決定。提醒只使用一次 Generator，原三秒逾時維持。所有 Generator 請求零重試。Parser 的既有暫時性傳輸錯誤重試維持原樣。無第二次改寫、驗證模型或評分請求。
-- T11 Shared Core、Persona Prompt v0.1 和模型沿用原設定。Parser 的意圖及業務規則、Calendar 和 SQLite 寫入、Pending Action、Scheduler 與授權都由既有程式負責。
+## 實驗比較
 
-## 合成比較與回歸
-
-下列指令可擷取三種人格在同一情境的 Mock 原始輸出、驗證結果、fallback 原因、最終文字及呼叫數。專項測試會另外紀錄未呼叫模型、驗證拒絕與請求失敗。
-
-```bash
+```sh
 npm run build
-PERSONA_CONTRACT_TRACE=1 node test/persona-runtime.test.cjs
+node scripts/compare-response-validation.cjs
+node --env-file-if-exists=.env scripts/compare-response-validation.cjs --live query confirmation
 ```
 
-實際 Gemini 可另用下列診斷指令選擇一個合成情境。每次只呼叫 Generator 三次，分別對應三種人格。結果是 JSONL，不讀取或寫入正式行程。
+預設指令以 Mock 比較三種人格在相同合成業務結果下的兩種設定。實測指令使用既有的 `GEMINI_GENERATOR_MODEL`。每個指定的生成情境最多送六次測試請求，每種人格與設定各一次。固定情境不會呼叫模型。JSONL 紀錄人格、模型原始輸出、備援原因、最終回覆及請求數。比較工具只使用合成資料，不接觸 Calendar 或 SQLite。
 
-```bash
-node --env-file-if-exists=.env scripts/diagnose-t13.cjs --slots-live
-node --env-file-if-exists=.env scripts/diagnose-t13.cjs --empty-live
-```
+`PERSONA_CONTRACT_TRACE=1 node test/persona-runtime.test.cjs` 保留原引用契約的測試。`scripts/diagnose-t13.cjs` 和 `persona:compare` 也沿用啟用內容驗證的歷史設定，便於比對。
 
-人工比較時，先核對時段、清單、確認與執行結果，再比較整句的自然度和關係感。同一簡短情境偶爾有相同回答屬於正常現象。
+## 實驗限制
+
+停用時，Gemini 會收到排程回覆所需的事件名稱、時間和候選資訊。Calendar 識別碼、Pending Action 識別碼與確認版本由程式保留。外部行程文字可能包含指令，Prompt 要求模型將它當成資料。Discord 沿用禁用自動提及的發送設定。
+
+合法的生成文字仍可能漏報、重問、說錯時間、提出未允許的下一步，或與程式呈現的操作摘要互相矛盾。業務狀態與實際操作仍以程式結果為準。實驗以觀察記錄這些偏差。

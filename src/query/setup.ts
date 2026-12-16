@@ -70,7 +70,8 @@ export async function setupCalendarHandlers(apiKey: string | undefined, env: Nod
     async checkConflict(range) { return (await getCalendar()).checkConflict(range); },
     async findAvailableSlots(range, duration) { return (await getCalendar()).findAvailableSlots(range, duration); },
   };
-  const generator = new ResponseGenerator(client, generatorModel, pending?.personaPreferences);
+  const validateResponseContent = env.RESPONSE_CONTENT_VALIDATION?.trim().toLowerCase() === "true";
+  const generator = new ResponseGenerator(client, generatorModel, pending?.personaPreferences, validateResponseContent);
   const reminderRepository = pending?.reminderRepository;
   const scheduler = reminderRepository && new Scheduler();
   const syncPolicy = scheduler && readReminderSyncPolicy(env, timezone);

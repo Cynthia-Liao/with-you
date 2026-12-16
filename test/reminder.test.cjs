@@ -70,7 +70,7 @@ function fixture(t, options = {}) {
   const load = t.mock.fn(options.load ?? (async () => event));
   const send = t.mock.fn(options.send ?? (async () => {}));
   const fetch = t.mock.fn(options.fetch ?? (async () => ({ type: ChannelType.GuildText, send })));
-  const generator = new ResponseGenerator(options.llm, "mock");
+  const generator = new ResponseGenerator(options.llm, "mock", undefined, true);
   const service = new ReminderService(repo, load, generator, createChannelNotifier({ channels: { fetch } }), zone, time.clock);
   const sync = new ReminderSync(repo, scheduler, service, time.clock);
   const records = () => db.all("SELECT * FROM reminders ORDER BY scheduled_at");

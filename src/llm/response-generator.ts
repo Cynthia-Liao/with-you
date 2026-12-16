@@ -6,8 +6,8 @@ import { assemblePersonaPrompt } from "./persona-prompt";
 import { draftQuestionText } from "./response-style";
 import { deleteOutcome, eventDetails, literalTitle, readableDuration, reminderSummary, reminderTitle } from "./response-facts";
 import { ResponseTime } from "./response-time";
-import { responsePlan, renderModelReply } from "./response-plan";
-import { responsePrompt } from "./response-prompt";
+import { inspectModelReply, responsePlan } from "./response-plan";
+import { responsePrompt, strictResponsePrompt } from "./response-prompt";
 
 export interface ResponseAudience {
   userId?: string;
@@ -15,36 +15,68 @@ export interface ResponseAudience {
   now?: number;
 }
 
+type GeneratedReply = {
+  content: string;
+  source: "fixed" | "generated" | "fallback";
+  fallbackReason?: string;
+};
+
 export class ResponseGenerator {
   constructor(
     private readonly client?: Pick<LlmClient, "generateJson">,
     private readonly model?: string,
     private readonly preferences?: Pick<PersonaPreferenceService, "getCurrentPersonaId">,
+    private readonly validateContent = false,
   ) {}
 
   async generate(context: ResponseContext, audience?: ResponseAudience): Promise<string> {
-    const persona = this.resolvePersona(audience?.userId);
+    return (await this.generateWithDetails(context, audience)).content;
+  }
+
+  async generateWithDetails(context: ResponseContext, audience?: ResponseAudience): Promise<GeneratedReply> {
     const now = audience?.now ?? Date.now();
     const fallback = renderFallback(context, now);
-    const plan = responsePlan(context, audience?.detailedQuery ?? false, now);
-    if (!this.client || !this.model || !plan) return fallback;
+    const detailed = audience?.detailedQuery ?? false;
+    const plan = responsePlan(context, detailed, now);
+    if (!this.client || !this.model || !plan) return { content: fallback, source: "fixed" };
 
-    const prompt = [responsePrompt, assemblePersonaPrompt(persona)].join("\n\n");
+    const persona = this.resolvePersona(audience?.userId);
+    const prompt = [this.validateContent ? strictResponsePrompt : responsePrompt, assemblePersonaPrompt(persona)].join("\n\n");
     const schema = {
       type: "object", properties: { response: { type: "string" } },
       required: ["response"], additionalProperties: false,
     };
+    const summary = !this.validateContent && hasOperationSummary(context);
+    const guidance = { communicativeIntent: plan.communicativeIntent, allowedNextActions: plan.allowedNextActions };
+    const input = this.validateContent ? {
+      scenario: context.type, verifiedState: plan.state, ...guidance,
+      references: Object.fromEntries(Object.entries(plan.facts).map(([key, { description }]) => [`{{${key}}}`, description])),
+    } : {
+      businessResult: {
+        type: context.type, state: plan.state,
+        facts: Object.fromEntries(Object.entries(plan.facts).map(([key, { value }]) => [key, value])),
+      },
+      context: { ...("timezone" in context && { timezone: context.timezone }),
+        ...(context.type === "query_result" && { detailedQuery: detailed }), operationSummaryIncluded: summary },
+      ...guidance,
+    };
+    const rejected = (fallbackReason: string): GeneratedReply => ({ content: fallback, source: "fallback", fallbackReason });
+    let result: unknown;
     try {
-      const references = Object.fromEntries(Object.entries(plan.facts)
-        .map(([key, { description }]) => [`{{${key}}}`, description]));
-      const result = await this.client.generateJson(this.model, prompt, {
-        scenario: context.type, verifiedState: plan.state, communicativeIntent: plan.communicativeIntent,
-        allowedNextActions: plan.allowedNextActions, references,
-      }, schema, { timeoutMs: context.type === "reminder" ? 3000 : 12000, retries: 0 });
-      return renderModelReply(result, plan) ?? fallback;
+      result = await this.client.generateJson(this.model, prompt, input, schema,
+        { timeoutMs: context.type === "reminder" ? 3000 : 12000, retries: 0 });
     } catch {
-      return fallback;
+      return rejected("request_or_json");
     }
+
+    if (!result || typeof result !== "object" || Object.keys(result).length !== 1 ||
+        !("response" in result) || typeof result.response !== "string" || !validDiscordText(result.response)) {
+      return rejected("basic_output");
+    }
+    const checked = this.validateContent ? inspectModelReply(result, plan) : { response: result.response.trim() };
+    if ("reason" in checked) return rejected(checked.reason);
+    const content = summary ? `${fallback}\n\n${checked.response}` : checked.response;
+    return validDiscordText(content) ? { content, source: "generated" } : rejected("basic_output");
   }
 
   private resolvePersona(userId?: string): PersonaId {
@@ -56,6 +88,17 @@ export class ResponseGenerator {
     }
   }
 
+}
+
+function validDiscordText(text: string): boolean {
+  return text.length <= 2_000 && Boolean(text.trim()) && !/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uD800-\uDFFF]/u.test(text);
+}
+
+function hasOperationSummary(context: ResponseContext): boolean {
+  return context.type === "draft_ready" || context.type === "delete_ready" || context.type === "event_created" ||
+    context.type === "delete_result" || context.type === "event_write_failed" || context.type === "switch_prompt" ||
+    (context.type === "draft_notice" && context.reason === "cancelled") ||
+    (context.type === "delete_notice" && context.reason === "failed");
 }
 
 function renderFallback(context: ResponseContext, now: number): string {
