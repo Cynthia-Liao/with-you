@@ -37,6 +37,8 @@ const cannot = /沒能|沒辦法|無法|失敗|未能|不能|未完成|未建立
 export function responsePlan(context: ResponseContext, detailed: boolean, now: number): Plan | undefined {
   const time = "timezone" in context ? new ResponseTime(context.timezone, now) : undefined;
   switch (context.type) {
+    case "casual_chat":
+      return plan("一般陪伴對話", "回應本輪使用者的話，不發起排程操作。");
     case "query_result": {
       const days = time!.queryDays(context.range);
       const facts: Facts = { days: fact("查詢日期或期間", days.label) };

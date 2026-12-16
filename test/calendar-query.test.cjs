@@ -136,7 +136,7 @@ for (const [message, parsed, expected] of [
   ["查 2026-02-30 的行程", query("2026-02-30"), /哪一天/],
   ["幫我新增明天的行程", { intent: "unsupported", dateText: "" }, /目前可以查詢/],
   ["幫我刪除今天的行程", { intent: "unsupported", dateText: "" }, /目前可以查詢/],
-  ["你好", { intent: "unclear", dateText: "" }, /你想查行事曆嗎/],
+  ["這個怎麼說", { intent: "unclear", dateText: "" }, /你想查行事曆嗎/],
   ["今天有什麼行程？", { intent: "query_events", dateText: 123 }, /沒能解析/],
   ["今天有什麼行程？", { ...query("今天"), callTool: true }, /沒能解析/],
 ]) {

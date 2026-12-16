@@ -1,7 +1,7 @@
-import { clockOptions } from "../calendar/scheduling-policy";
+import { clockOptions, normalizeClockPeriod, parseDuration } from "../calendar/scheduling-policy";
 import { draftDateText, resolveDateRange, resolveDraftDatePhrase } from "../query/date-range";
 import { deleteIntents, switchIntents, type DeleteCommand, type ParserInput, type ParserOutput } from "../query/types";
-import { createIntents, draftFieldsSchema, preserveDraftClockPeriod, validateDraftFields, type CreateIntent } from "../query/create-input";
+import { createIntents, draftFieldsSchema, explicitConfirmation, preserveDraftClockPeriod, validateDraftFields, type CreateIntent } from "../query/create-input";
 import type { LlmClient } from "./client";
 import { parserPrompt } from "./parser-prompt";
 
@@ -10,7 +10,7 @@ const deleteTextFields = ["keyword", "startTime", "endTime", "endDateText", "day
 const schema = {
   type: "object",
   properties: {
-    intent: { type: "string", enum: ["query_events", "needs_clarification", "unsupported", "unclear", ...createIntents, ...deleteIntents, ...switchIntents, "unsupported_delete"] },
+    intent: { type: "string", enum: ["query_events", "needs_clarification", "unsupported", "unclear", "casual_chat", ...createIntents, ...deleteIntents, ...switchIntents, "unsupported_delete"] },
     dateText: { type: "string" },
     fields: {
       ...draftFieldsSchema,
@@ -27,11 +27,24 @@ export class LlmParser {
   async parse(input: ParserInput): Promise<ParserOutput> {
     const result = await this.client.generateJson(this.model, parserPrompt, input, schema);
     if (!result || typeof result !== "object" || Object.keys(result).some((key) => !["intent", "dateText", "fields"].includes(key)) ||
-        !("intent" in result) || !("dateText" in result) || typeof result.dateText !== "string") {
+        !("intent" in result) || typeof result.intent !== "string" || !schema.properties.intent.enum.includes(result.intent) ||
+        !("dateText" in result) || typeof result.dateText !== "string") {
       throw new Error("Invalid Calendar parser output.");
     }
     const { intent, dateText } = result;
     const rawFields = "fields" in result ? result.fields : undefined;
+    if (intent === "casual_chat") {
+      if (dateText || Object.keys(validateDraftFields(rawFields, input.currentMessage)).length) {
+        throw new Error("Unexpected fields for casual chat.");
+      }
+      return scheduleReplyMisreadAsChat(input) ?? { intent };
+    }
+    if (isPlainCasualMessage(input.currentMessage)) {
+      if (dateText && !input.currentMessage.includes(dateText)) throw new Error("Calendar date lacks original text.");
+      if (deleteIntents.some((candidate) => candidate === intent)) validateDeleteFields(rawFields, input.currentMessage);
+      else validateDraftFields(rawFields, input.currentMessage);
+      return { intent: "casual_chat" };
+    }
     // Clear read-only wording takes precedence if a model mistakes a queried event name for a write.
     const readOnly = isReadOnlyQuestion(input.currentMessage);
     if (readOnly && (intent === "create_event" || intent === "delete_event" || intent === "new_operation")) {
@@ -99,6 +112,55 @@ export class LlmParser {
   }
 }
 
+function scheduleReplyMisreadAsChat(input: ParserInput): ParserOutput | undefined {
+  const text = input.currentMessage.trim().replace(/[。！!？?～~…\s]+$/u, "");
+  const dateText = draftDateText(input, "");
+  const hasQueryClause = input.currentMessage.split(/[，,。！？!?；;]+/).some((clause) => {
+    const request = clause.trim().replace(/^(?:可以|能不能|能否)(?:請)?/, "");
+    return /(?:行程|行事曆|會議)/.test(request) && isReadOnlyQuestion(request);
+  });
+  if (hasQueryClause) {
+    const range = dateText && resolveDateRange(input, dateText);
+    return range ? { intent: "query_events", range } : { intent: "needs_clarification" };
+  }
+
+  const active = input.activePendingAction;
+  if (!active || active.status === "EXECUTING") return undefined;
+  if (active.switchTo) {
+    if (/^(?:繼續原操作|取消切換|不要切換)$/.test(text)) return { intent: "keep_operation" };
+    if (/^(?:切換|切換至新操作|切換到新操作)$/.test(text)) return { intent: "switch_operation" };
+  }
+  if (/^取消(?:(?:目前|這次|這個)?(?:草稿|操作))?[。!]*$/.test(input.currentMessage.trim().normalize("NFKC"))) {
+    return { intent: "cancel_draft", relationship: "current", dateText: "", fields: {} };
+  }
+  if (!active.switchTo && explicitConfirmation(text, active.actionType)) {
+    return { intent: "confirm_draft", relationship: "current", dateText: "", fields: {} };
+  }
+  if (active.actionType !== "create" || active.status !== "COLLECTING" || active.switchTo) return undefined;
+  const supplement = { intent: "update_draft", relationship: "current" } as const;
+  if (dateText && text === dateText) return { ...supplement, dateText, fields: {} };
+  if (parseDuration(text) !== undefined) return { ...supplement, dateText: "", fields: { durationText: text } };
+  const dayPeriod = normalizeClockPeriod(text);
+  if (dayPeriod) return { ...supplement, dateText: "", fields: { dayPeriod } };
+  const clock = dateText && text.startsWith(dateText) ? text.slice(dateText.length).trim() : text;
+  // UTC is used here only to recognize clock syntax. The draft workflow resolves the actual date and timezone.
+  if (clockOptions(clock, "2000-01-01", "UTC").length) {
+    return { ...supplement, dateText, fields: { [active.clockPeriod?.field ?? "startTime"]: clock } };
+  }
+  return undefined;
+}
+
+function isPlainCasualMessage(message: string): boolean {
+  if (/行事曆|行程|空檔|排程|新增|安排|排進|幫我|替我|刪除|刪掉|改期|改成|改為|改到|確認|取消|切換/.test(message)) {
+    return false;
+  }
+  const clauses = message.split(/[，,。！？!?；;、～~…]+/u).map((clause) => clause.trim()).filter(Boolean);
+  const greeting = /^(?:嗨|哈囉|你好|早安|午安|晚安|hi|hello|在嗎|(?:哥哥|寶寶|小狗|管家)(?:在嗎)?)$/i;
+  const sharing = /^(?:(?:哥哥|寶寶|管家)\s*)?(?:我\s*)?(?:(?:今天|現在|真的|有點)\s*)*(?:好累|很累|太累|累了|好睏|(?:好|很)?不舒服|頭暈|不想(?:動|讀|看|寫|工作|做)|想休息|不要再勸|才(?:讀|看|寫)|終於(?:做完|讀完|寫完))/;
+  // Every clause must look social so an explicit scheduling follow-up can still reach its workflow.
+  return clauses.length > 0 && clauses.every((clause) => greeting.test(clause) || sharing.test(clause));
+}
+
 function validateDeleteFields(value: unknown, message: string): DeleteCommand["fields"] {
   if (value === undefined) return {};
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid delete fields.");
@@ -114,7 +176,7 @@ function validateDeleteFields(value: unknown, message: string): DeleteCommand["f
 function isReadOnlyQuestion(message: string): boolean {
   const text = message.trim();
   if (/^(?:(?:請)?(?:幫我|替我)?\s*)?(?:新增|建立|安排|刪除|刪掉|取消)/.test(text)) return false;
-  const asksToRead = /^(?:(?:請)?(?:幫我|替我)?\s*(?:查(?:一下|詢|看|查)|看(?:看|一下))|(?:請問)?[^，。？！?]{0,24}(?:有沒有|有什麼|有哪些)(?:行程|會議|事(?:情)?)\s*[？?。]*$)/.test(text);
+  const asksToRead = /^(?:(?:請)?(?:幫我|替我)?\s*(?:查(?:一下|詢|看|查|(?=.{0,24}(?:行程|行事曆|會議)))|看(?:看|一下))|(?:請問)?[^，。？！?]{0,24}(?:有沒有|有什麼|有哪些)(?:行程|會議|事(?:情)?)\s*[？?。]*$)/.test(text);
   const alsoWrites = /(?:[，,。；;]|順便|然後)\s*(?:幫我|請)?(?:新增|建立|安排|刪除|刪掉|取消)/.test(text);
   return asksToRead && !alsoWrites;
 }

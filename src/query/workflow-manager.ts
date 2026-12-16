@@ -19,6 +19,9 @@ export class WorkflowManager {
   ) {}
 
   async handleParsed(parsed: ParserOutput, timezone: string, turn?: DraftTurn): Promise<ResponseContext> {
+    if (parsed.intent === "casual_chat") {
+      return turn ? { type: "casual_chat", currentMessage: turn.message.text } : { type: "unsupported" };
+    }
     if (parsed.intent === "unsupported_delete") return { type: "delete_notice", reason: "unsupported" };
     if (parsed.intent === "keep_operation" || parsed.intent === "switch_operation") {
       return this.handleTextSwitch(parsed.intent === "switch_operation", timezone, turn);
