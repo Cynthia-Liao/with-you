@@ -1,5 +1,5 @@
 import type { LlmParser } from "../llm/parser";
-import type { ResponseGenerator } from "../llm/response-generator";
+import type { ResponseAudience, ResponseGenerator } from "../llm/response-generator";
 import type { PendingActionRepository } from "../storage/pending-action-repository";
 import { buildParserInput } from "./conversation-manager";
 import type { ButtonCommand, ConfirmationControls, MessageInput, ParserInput, ParserOutput, ResponseContext } from "./types";
@@ -17,8 +17,9 @@ export function controlsFor(context: ResponseContext): ConfirmationControls | un
   return undefined;
 }
 
-async function reply(context: ResponseContext, generator: Pick<ResponseGenerator, "generate">, notify: Notify): Promise<void> {
-  const content = await generator.generate(context);
+async function reply(context: ResponseContext, generator: Pick<ResponseGenerator, "generate">, notify: Notify,
+  audience: ResponseAudience): Promise<void> {
+  const content = await generator.generate(context, audience);
   const controls = controlsFor(context);
   if (controls) await notify(content, controls);
   else await notify(content);
@@ -39,7 +40,7 @@ export function createMessageHandler(
       active = pending?.findActive(message.userId);
       input = buildParserInput(message, timezone, { findActive: () => active });
     } catch {
-      await reply({ type: "error", source: "draft" }, generator, notify);
+      await reply({ type: "error", source: "draft" }, generator, notify, { userId: message.userId });
       return;
     }
     try {
@@ -50,7 +51,9 @@ export function createMessageHandler(
     const context: ResponseContext = parsed
       ? await workflow.handleParsed(parsed, timezone, { message, active })
       : { type: "error", source: "parser" };
-    await reply(context, generator, notify);
+    const detailedQuery = context.type === "query_result" && /詳細|詳情|細節|完整|明細|逐筆|起訖|起迄|結束|時長|多久|幾點到幾點|detail/i
+      .test(message.text.normalize("NFKC"));
+    await reply(context, generator, notify, { userId: message.userId, detailedQuery, now: Date.parse(message.receivedAt) });
   };
 }
 
@@ -59,5 +62,5 @@ export function createInteractionHandler(
   workflow: Pick<WorkflowManager, "handleButton">,
   generator: Pick<ResponseGenerator, "generate">,
 ): HandleInteraction {
-  return async (command, notify) => reply(await workflow.handleButton(command, timezone), generator, notify);
+  return async (command, notify) => reply(await workflow.handleButton(command, timezone), generator, notify, { userId: command.userId });
 }

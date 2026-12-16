@@ -57,7 +57,10 @@ test("IT-02/03 只以成功送出的最新摘要接受文字確認；重啟後�
   ]);
   t.mock.method(globalThis, "fetch", async (input, init) => {
     const body = await new Request(input, init).json();
-    const { currentMessage } = JSON.parse(body.contents[0].parts[0].text);
+    const { currentMessage, references } = JSON.parse(body.contents[0].parts[0].text);
+    if (references) {
+      return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ response: "" }) }] } }] });
+    }
     assert.ok(outputs.has(currentMessage));
     return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(outputs.get(currentMessage)) }] } }] });
   });
@@ -169,8 +172,8 @@ test("IT-01/02/03 日期格式一致、跨日可辨識、一般回覆省略識�
     { type: "delete_candidates", timezone: zone, events: [event], version: 42 },
   ];
   for (const context of cases) {
-    const reply = await generator.generate(context);
-    assert.match(reply, /2026年12月15日 23:00 ～ 2026年12月16日 01:00/);
+    const reply = await generator.generate(context, { now: Date.parse(now) });
+    assert.match(reply, /明天(?:晚上十一點到後天凌晨一點| 23:00–後天 01:00)/);
     assert.doesNotMatch(reply, /2026-12-|\+08:00|版本 42|secret-action-id|secret-event-id/);
   }
   const slots = await generator.generate(cases[2]);

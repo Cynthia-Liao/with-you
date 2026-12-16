@@ -24,6 +24,17 @@ export function windowFor(date: string, timezone: string, kind: keyof typeof sch
   return start && end ? { start, end } : undefined;
 }
 
+const clockPeriods = {
+  上午: "上午", 早上: "上午", 凌晨: "上午", 清晨: "上午",
+  下午: "下午", 晚上: "下午", 中午: "下午",
+} as const;
+
+export const clockPeriodAliases = Object.keys(clockPeriods);
+
+export function normalizeClockPeriod(value: string): "上午" | "下午" | undefined {
+  return Object.hasOwn(clockPeriods, value) ? clockPeriods[value as keyof typeof clockPeriods] : undefined;
+}
+
 export function clockOptions(text: string, date: string | undefined, timezone: string, period?: "上午" | "下午"): string[] {
   const value = text.normalize("NFKC").trim().replace(/\s+/g, "");
   if (Number.isFinite(parseTimestamp(value))) {
@@ -43,7 +54,7 @@ export function clockOptions(text: string, date: string | undefined, timezone: s
   const millisecond = Number((match[5] ?? "").padEnd(3, "0"));
   const marker = match[1] ?? (match[6] && hour <= 12 ? period : undefined);
   const hours = marker
-    ? hour < 1 || hour > 12 ? [] : [hour % 12 + (/^(下午|晚上|中午)$/.test(marker) ? 12 : 0)]
+    ? hour < 1 || hour > 12 ? [] : [hour % 12 + (normalizeClockPeriod(marker) === "下午" ? 12 : 0)]
     : match[2] || hour === 0 || hour > 12 ? [hour] : [hour % 12, hour % 12 + 12];
   return hours.flatMap((h) => {
     try {

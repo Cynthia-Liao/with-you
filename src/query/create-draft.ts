@@ -25,7 +25,7 @@ export function editDraft(
     if (!fields.shiftText || !fields.shiftDirection || !previous.startTime || !previous.endTime ||
         dateText || fields.startTime || fields.endTime || suppliedDuration !== undefined ||
         fields.preferredStart || fields.preferredEnd || fields.dayPeriod) {
-      throw new DraftInputError("請提供整體移動的方向與時長，或直接提供新的起訖時間。");
+      throw new DraftInputError("shift_details");
     }
     const minutes = readDuration(fields.shiftText) * (fields.shiftDirection === "later" ? 1 : -1);
     const start = addMinutes(previous.startTime, minutes);
@@ -43,7 +43,7 @@ export function editDraft(
   if (fields.resolution) {
     if (dateText || suppliedDuration !== undefined || fields.startTime || fields.endTime ||
         fields.preferredStart || fields.preferredEnd || fields.dayPeriod) {
-      throw new DraftInputError("請直接提供完整的新時間，或只回答要保留哪一項。");
+      throw new DraftInputError("resolution_or_new_range");
     }
     applyResolution(payload, fields.resolution, timezone);
     clearResolvedHints(payload);
@@ -68,9 +68,8 @@ export function editDraft(
     return { payload };
   }
 
-  const addsClockPeriod = !!fields.dayPeriod && !fields.startTime && !fields.endTime &&
-    !!(previous.timeHints?.startTime || previous.timeHints?.endTime) && !fields.preferredStart && !fields.preferredEnd;
-  const windowChanged = !!(fields.preferredStart || fields.preferredEnd || (fields.dayPeriod && !addsClockPeriod));
+  const hasClockHint = !!(hints.startTime || hints.endTime);
+  const windowChanged = !!(fields.preferredStart || fields.preferredEnd || (fields.dayPeriod && !hasClockHint));
   if (windowChanged && (fields.preferredStart || fields.preferredEnd)) {
     // A one-sided preference can reuse the existing opposite boundary.
     if (!hints.preferredStart && payload.preferredTimeRange) {
@@ -80,12 +79,12 @@ export function editDraft(
       hints.preferredEnd = localClock(payload.preferredTimeRange.end, timezone);
     }
   }
-  if (hints.preferredStart || hints.preferredEnd || (hints.dayPeriod && !addsClockPeriod)) {
+  if (hints.preferredStart || hints.preferredEnd || (hints.dayPeriod && !hasClockHint)) {
     const preference = readPreference(hints, date, timezone);
     if (!preference) {
       storeHints(payload, hints);
       if (suppliedDuration !== undefined && !(payload.startTime && payload.endTime)) payload.durationMinutes = suppliedDuration;
-      return { payload, question: "想在哪段時間內找空檔？請提供明確的開始和結束時間，例如 13:00 到 17:00。" };
+      return { payload, question: "preference_bounds" };
     }
     payload.preferredTimeRange = preference;
     delete payload.conflictSearchRange;
@@ -115,14 +114,14 @@ export function editDraft(
     if ((hints.startTime && !start) || (hints.endTime && !end)) {
       if (explicitDuration !== undefined && !(payload.startTime && payload.endTime)) payload.durationMinutes = explicitDuration;
       storeHints(payload, hints);
-      return { payload, question: "請用上午、下午或 24 小時制確認時間，例如下午四點或 16:00。" };
+      return { payload, question: "clock_period" };
     }
     if (payload.startTime && payload.endTime && (start === undefined || end === undefined) && explicitDuration === undefined) {
       payload.pendingClarification = { kind: start ? "start_change" : "end_change", time: start ?? end! };
       delete payload.timeHints;
       return { payload, question: start
-        ? "新的開始時間已記下。要維持原時長，還是維持原結束時間？"
-        : "新的結束時間已記下。要維持原時長，還是維持原開始時間？" };
+        ? "changed_start"
+        : "changed_end" };
     }
     assignTimes(payload, start ?? (end && explicitDuration === undefined ? payload.startTime : undefined),
       end ?? (start && explicitDuration === undefined ? payload.endTime : undefined),
@@ -133,7 +132,7 @@ export function editDraft(
 
   if (suppliedDuration !== undefined && payload.startTime && payload.endTime && suppliedDuration !== payload.durationMinutes) {
     payload.pendingClarification = { kind: "duration_change", minutes: suppliedDuration };
-    return { payload, question: "改成新的時長時，要維持原開始時間，還是維持原結束時間？" };
+    return { payload, question: "changed_duration" };
   }
   if (suppliedDuration !== undefined) {
     assignTimes(payload, payload.startTime, payload.endTime, suppliedDuration, timezone);
@@ -154,18 +153,18 @@ export function assignTimes(
     if (start && end) {
       const actual = durationMinutes({ start, end });
       if (minutes !== undefined && actual !== minutes) {
-        throw new DraftInputError("起訖時間和提供的時長不一致，請確認要使用哪一組資料。");
+        throw new DraftInputError("duration_mismatch");
       }
       const date = localDate(start, timezone);
       if (localDate(end, timezone) !== date || (payload.localDate && payload.localDate !== date)) {
-        throw new DraftInputError("目前支援同一天內的行程，請提供同日的起訖時間。");
+        throw new DraftInputError("same_day");
       }
       payload.localDate = date;
       minutes = actual;
     }
   } catch (error) {
     if (error instanceof DraftInputError) throw error;
-    throw new DraftInputError("請確認結束時間晚於開始時間，並提供有效的時長。");
+    throw new DraftInputError("end_after_start");
   }
   if (start) payload.startTime = start; else delete payload.startTime;
   if (end) payload.endTime = end; else delete payload.endTime;
@@ -181,7 +180,7 @@ function resolveDraftDate(previous: CreateEventPayload, fields: DraftFields, dat
     } catch {
       // Invalid absolute dates are reported as a clarification.
     }
-    throw new DraftInputError("請提供一個明確日期，例如明天、下週一或 2026-12-15。");
+    throw new DraftInputError("invalid_date");
   }
   const absolute = [fields.startTime, fields.endTime, fields.preferredStart, fields.preferredEnd]
     .find((value) => value && Number.isFinite(parseTimestamp(value.trim())));
@@ -192,7 +191,7 @@ function resolveDraftDate(previous: CreateEventPayload, fields: DraftFields, dat
 function retime(payload: CreateEventPayload, date: string, timezone: string): void {
   function move(time: string): string {
     const [result] = clockOptions(localClock(time, timezone), date, timezone);
-    if (!result) throw new DraftInputError("這一天的當地時間無法確定，請提供另一個時刻。");
+    if (!result) throw new DraftInputError("invalid_local_time");
     return result;
   }
   if (payload.startTime) payload.startTime = move(payload.startTime);
@@ -237,13 +236,27 @@ function applyResolution(payload: CreateEventPayload, resolution: NonNullable<Dr
       return;
     }
   }
-  throw new DraftInputError("請說明要保留哪一項，或直接提供新的起訖時間。");
+  throw new DraftInputError("invalid_resolution");
 }
 
 function readDuration(text: string): number {
   const minutes = parseDuration(text);
-  if (minutes === undefined) throw new DraftInputError("請提供有效的活動時長，例如 90 分鐘或兩小時。");
+  if (minutes === undefined) throw new DraftInputError("invalid_duration");
   return minutes;
+}
+
+export function pendingClockPeriod(payload: CreateEventPayload, timezone: string) {
+  const { localDate: date, timeHints, preferredTimeRange } = payload;
+  if (!date || !timeHints) return undefined;
+  const start = readClock(timeHints.startTime, date, timezone, timeHints.dayPeriod, payload.startTime, preferredTimeRange);
+  for (const field of ["startTime", "endTime"] as const) {
+    const text = timeHints[field];
+    const previous = field === "startTime" ? payload.startTime : payload.endTime ?? start;
+    if (!text || readClock(text, date, timezone, timeHints.dayPeriod, previous, preferredTimeRange)) continue;
+    const [first, second] = clockOptions(text, date, timezone, timeHints.dayPeriod);
+    if (first && second) return { field, text, times: [first, second] as const };
+  }
+  return undefined;
 }
 
 function readClock(text: string | undefined, date: string, timezone: string, period?: "上午" | "下午",

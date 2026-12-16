@@ -1,6 +1,7 @@
-import { resolveDateRange } from "../query/date-range";
+import { clockOptions } from "../calendar/scheduling-policy";
+import { draftDateText, resolveDateRange, resolveDraftDatePhrase } from "../query/date-range";
 import { deleteIntents, switchIntents, type DeleteCommand, type ParserInput, type ParserOutput } from "../query/types";
-import { createIntents, draftFieldsSchema, validateDraftFields, type CreateIntent } from "../query/create-input";
+import { createIntents, draftFieldsSchema, preserveDraftClockPeriod, validateDraftFields, type CreateIntent } from "../query/create-input";
 import type { LlmClient } from "./client";
 import { parserPrompt } from "./parser-prompt";
 
@@ -49,28 +50,45 @@ export class LlmParser {
       return { intent: intent as typeof switchIntents[number] | "unsupported_delete" };
     }
     if (createIntents.some((candidate) => candidate === intent)) {
-      if (dateText && !input.currentMessage.includes(dateText)) {
+      const canRecoverDate = intent === "create_event" || intent === "update_draft";
+      if (!canRecoverDate && dateText && !input.currentMessage.includes(dateText)) {
         throw new Error("Calendar draft date lacks original text.");
       }
-      const fields = validateDraftFields("fields" in result ? result.fields : undefined, input.currentMessage);
+      const fields = validateDraftFields(rawFields, input.currentMessage);
       const explicitOtherAction = /(?:另外|另行)\s*(?:新增|建立|安排|刪除)|(?:新增|建立|安排|刪除|取消)\s*另一\s*(?:筆|個|項)/.test(input.currentMessage);
       if (input.activePendingAction && explicitOtherAction && intent !== "create_event") {
         return { intent: "new_operation", relationship: "new", dateText: "", fields: {} };
       }
-      return { intent: intent as CreateIntent, relationship: intent === "create_event" || intent === "new_operation" ? "new" : "current", dateText, fields };
+      return { intent: intent as CreateIntent, relationship: intent === "create_event" || intent === "new_operation" ? "new" : "current",
+        dateText: canRecoverDate ? draftDateText(input, dateText, fields.title) : dateText,
+        fields: canRecoverDate ? preserveDraftClockPeriod(fields, dateText, input.currentMessage) : fields };
     }
     if ("fields" in result) {
       const fields = validateDraftFields(result.fields, input.currentMessage);
       // A title-only create request is incomplete, but it is still a create draft.
       if (intent === "needs_clarification" && dateText === "" && fields.title && Object.keys(fields).length === 1 &&
           /^(?:(?:請)?(?:幫我|替我)|我(?:想要?|要))?\s*(?:安排|新增|建立|排入)/.test(input.currentMessage.trim())) {
-        return { intent: "create_event", relationship: "new", dateText, fields };
+        return { intent: "create_event", relationship: "new", dateText: draftDateText(input, dateText, fields.title), fields };
       }
       if (Object.keys(fields).length) {
         throw new Error("Unexpected Calendar draft fields.");
       }
     }
     if (intent === "query_events") {
+      const active = input.activePendingAction;
+      if (active?.actionType === "create" && active.status === "COLLECTING" && !active.switchTo) {
+        const message = input.currentMessage.trim();
+        const draftDate = draftDateText(input, "");
+        if (draftDate && message.startsWith(draftDate)) {
+          const clock = message.slice(draftDate.length).trim();
+          const date = resolveDraftDatePhrase(input, draftDate);
+          // A bare date and unambiguous clock can answer a collecting draft. Queries keep their wording.
+          if (clockOptions(clock, date, input.timezone).length === 1) {
+            const field = active.clockPeriod?.field ?? "startTime";
+            return { intent: "update_draft", relationship: "current", dateText: draftDate, fields: { [field]: clock } };
+          }
+        }
+      }
       const range = dateText.trim() && resolveDateRange(input, dateText.trim());
       return range ? { intent, range } : { intent: "needs_clarification" };
     }

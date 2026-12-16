@@ -70,7 +70,7 @@ function fixture(t, options = {}) {
   const load = t.mock.fn(options.load ?? (async () => event));
   const send = t.mock.fn(options.send ?? (async () => {}));
   const fetch = t.mock.fn(options.fetch ?? (async () => ({ type: ChannelType.GuildText, send })));
-  const generator = new ResponseGenerator(options.llm, "mock");
+  const generator = new ResponseGenerator(options.llm, "mock", undefined, true);
   const service = new ReminderService(repo, load, generator, createChannelNotifier({ channels: { fetch } }), zone, time.clock);
   const sync = new ReminderSync(repo, scheduler, service, time.clock);
   const records = () => db.all("SELECT * FROM reminders ORDER BY scheduled_at");
@@ -78,7 +78,7 @@ function fixture(t, options = {}) {
 }
 
 test("兩筆提醒持久化，無需訊息即在指定時間向來源頻道發送，並重新讀取事件", async (t) => {
-  const generateJson = t.mock.fn(async (_model, _prompt, _input, schema) => ({ opening: schema.properties.opening.enum[1] }));
+  const generateJson = t.mock.fn(async () => ({ response: "{{timing}}就是{{event}}的開始時間（{{start}}）。" }));
   const app = fixture(t, { llm: { generateJson }, load: async () => ({ ...event, title: "新版 paper" }) });
   const result = app.sync.syncEvent(event);
   assert.deepEqual(result.records.map(({ status }) => status), ["SCHEDULED", "SCHEDULED"]);
@@ -92,10 +92,11 @@ test("兩筆提醒持久化，無需訊息即在指定時間向來源頻道發�
   assert.deepEqual(app.load.mock.calls.map((call) => call.arguments), [[event.calendarId, event.eventId], [event.calendarId, event.eventId]]);
   assert.deepEqual(app.fetch.mock.calls.map((call) => call.arguments), [[event.channelId], [event.channelId]]);
   const [first, second] = app.send.mock.calls.map(({ arguments: [part] }) => part.content);
-  assert.match(first, /10 分鐘.*新版 paper.*15:00.*留點時間/);
-  assert.match(second, /已到.*新版 paper.*15:00.*第一步/);
+  assert.match(first, /10 分鐘.*新版 paper.*下午三點/);
+  assert.match(second, /^現在.*新版 paper.*下午三點/);
   const request = generateJson.mock.calls[0].arguments;
-  assert.deepEqual(request[2], { reminderType: "BEFORE_START", minutesUntilStart: 10 });
+  assert.equal(request[2].scenario, "reminder");
+  assert.ok(Object.hasOwn(request[2].references, "{{timing}}"));
   assert.deepEqual(request[4], { timeoutMs: 3000, retries: 0 });
   assert.deepEqual(app.records().map(({ status, sent_at }) => [status, sent_at]),
     [["SENT", "2026-12-15T06:50:02.500Z"], ["SENT", startTime]]);
@@ -234,7 +235,7 @@ test("Gemini 失敗或輸出越界仍發出固定模板，實際 Gemini client �
   const failed = fixture(t, { llm: new LlmClient(models) });
   failed.sync.syncEvent(event);
   await failed.time.advanceTo(before);
-  assert.match(failed.send.mock.calls[0].arguments[0].content, /讀 paper.*15:00.*準備一下/);
+  assert.match(failed.send.mock.calls[0].arguments[0].content, /^約 10 分鐘.*讀 paper.*下午三點/);
   assert.equal(models.generateContent.mock.callCount(), 1);
   const { config } = models.generateContent.mock.calls[0].arguments[0];
   assert.deepEqual(config.httpOptions, { timeout: 3000, retryOptions: { attempts: 1 } });
@@ -244,7 +245,7 @@ test("Gemini 失敗或輸出越界仍發出固定模板，實際 Gemini client �
   const invalid = fixture(t, { llm: { generateJson: async () => ({ opening: "已完成，五分鐘後會再提醒你。" }) } });
   invalid.sync.syncEvent(event);
   await invalid.time.advanceTo(startTime);
-  assert.match(invalid.send.mock.calls[0].arguments[0].content, /讀 paper.*15:00.*可以開始/);
+  assert.match(invalid.send.mock.calls[0].arguments[0].content, /^已到.*讀 paper.*下午三點/);
   assert.doesNotMatch(invalid.send.mock.calls[0].arguments[0].content, /已完成|再提醒/);
 });
 
@@ -256,7 +257,7 @@ test("Gemini 請求逾時只嘗試一次，提醒仍照常發送", async (t) => 
   await app.time.advanceTo(before);
   assert.deepEqual(timeout.mock.calls.map((call) => call.arguments), [[3000]]);
   assert.equal(models.generateContent.mock.callCount(), 1);
-  assert.match(app.send.mock.calls[0].arguments[0].content, /讀 paper.*準備一下/);
+  assert.match(app.send.mock.calls[0].arguments[0].content, /^約 10 分鐘.*讀 paper/);
   assert.equal(app.records()[0].status, "SENT");
 });
 
@@ -309,7 +310,7 @@ for (const entry of ["自然語言", "Discord 按鈕"]) {
     }
     assert.equal(app.createEvent.mock.callCount(), 1);
     assert.equal(parse.mock.callCount(), entry === "自然語言" ? 1 : 0);
-    assert.match(reply.mock.calls[0].arguments[0], /已新增行程.*\n.*\n已安排開始前十分鐘及開始當下的提醒/);
+    assert.match(reply.mock.calls[0].arguments[0], /已新增行程[\s\S]*已安排開始前十分鐘及開始當下的提醒/);
     const action = app.repository.get(app.ready.id);
     assert.equal(action.status, "COMPLETED");
     assert.equal(action.executionResult.outcome, "created");
@@ -583,7 +584,7 @@ test("發送前發現改期會取消舊提醒、重新同步，並以最新名�
   assert.deepEqual(app.records().map(({ status, error_code }) => [status, error_code]),
     [["CANCELLED", "EVENT_CHANGED"], ["CANCELLED", "EVENT_CHANGED"], ["PENDING", null], ["PENDING", null]]);
   await app.time.advanceTo("2026-12-15T07:10:00Z");
-  assert.match(app.send.mock.calls[0].arguments[0].content, /改期的 paper.*15:20/);
+  assert.match(app.send.mock.calls[0].arguments[0].content, /改期的 paper.*下午三點二十分/);
   assert.deepEqual(app.fetch.mock.calls[0].arguments, [moved.channelId]);
 });
 

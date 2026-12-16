@@ -1,15 +1,17 @@
+import { ResponseGenerator } from "../llm/response-generator";
 import type { PendingActionWorkflow } from "./workflow";
 
 type NotifyChannel = (channelId: string, message: string) => Promise<void>;
-const expirationMessage = "這次行事曆操作已逾時。需要的話，可以重新提出需求。";
+const defaultGenerator = new ResponseGenerator();
 
 export async function processPendingExpiration(
   workflow: Pick<PendingActionWorkflow, "expireDue">,
   notify: NotifyChannel,
+  generator: Pick<ResponseGenerator, "generate"> = defaultGenerator,
 ): Promise<void> {
   for (const action of workflow.expireDue()) {
     try {
-      await notify(action.channelId, expirationMessage);
+      await notify(action.channelId, await generator.generate({ type: "pending_expired" }, { userId: action.userId }));
     } catch {
       console.error("Pending Action expiration notification failed.");
     }
@@ -19,10 +21,11 @@ export async function processPendingExpiration(
 export function startPendingExpiration(
   workflow: Pick<PendingActionWorkflow, "expireDue">,
   notify: NotifyChannel,
+  generator?: Pick<ResponseGenerator, "generate">,
 ): () => Promise<void> {
   let running: Promise<void> | undefined;
   function sweep(): void {
-    running ??= processPendingExpiration(workflow, notify)
+    running ??= processPendingExpiration(workflow, notify, generator)
       .catch(() => console.error("Pending Action expiration sweep failed."))
       .finally(() => { running = undefined; });
   }

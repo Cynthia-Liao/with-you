@@ -117,7 +117,7 @@ test("完整草稿經 Discord 顯示兩個版本化按鈕，按鈕確認跳過 P
     content: `幫我安排明天 15:00 到 17:00 ${title}`,
   });
   const [part] = send.mock.calls[0].arguments;
-  assert.match(part.content, /2026年12月15日 15:00 ～ 17:00/);
+  assert.match(part.content, /明天下午三點到五點/);
   const [{ components }] = part.components.map((row) => row.toJSON());
   assert.deepEqual(components.map((button) => button.label), ["確認新增", "取消操作"]);
   const active = app.current();
@@ -132,7 +132,7 @@ test("完整草稿經 Discord 顯示兩個版本化按鈕，按鈕確認跳過 P
   const authorized = buttonInteraction(components[0].custom_id, send);
   await onInteraction(authorized);
   assert.equal(authorized.deferred, true);
-  assert.match(send.mock.calls[1].arguments[0].content, /已新增行程/);
+  assert.match(send.mock.calls[1].arguments[0].content, /已新增/);
   assert.doesNotMatch(send.mock.calls[1].arguments[0].content, /提醒/);
   assert.equal(generateJson.mock.callCount(), 1);
   assert.equal(app.insert.mock.callCount(), 1);
@@ -161,7 +161,7 @@ for (const words of ["就這個吧", "幫我記到行事曆"]) {
     const result = await app.run({ intent: "query_events", range });
     assert.equal(result.events[0].eventId, requestBody.id);
     assert.equal(result.events[0].title, title);
-    assert.match(notify.mock.calls[0].arguments[0], /已新增行程/);
+    assert.match(notify.mock.calls[0].arguments[0], /已新增/);
   });
 }
 

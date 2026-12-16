@@ -6,6 +6,41 @@ const relativeDays: ReadonlyMap<string, number> = new Map([
   ["今天", 0], ["今日", 0], ["明天", 1], ["明日", 1], ["後天", 2], ["昨天", -1], ["昨日", -1],
 ]);
 
+const draftDatePattern = /(?<![\d/-])\d{4}(?:-\d{2}-\d{2}(?![Tt]\d)|\/\d{1,2}\/\d{1,2}|年\d{1,2}月\d{1,2}[日號])(?![\d/-])|(?<![上下])[上這本下](?:週|周|星期)[一二三四五六日天]|今天|今日|明天|明日|(?<!大)後天|昨天|昨日/g;
+
+export function resolveDraftDatePhrase(input: ParserInput, phrase: string): string | undefined {
+  try {
+    const today = Temporal.Instant.from(input.now).toZonedDateTimeISO(input.timezone).toPlainDate();
+    return resolveDate(phrase, today)?.toString();
+  } catch (error) {
+    if (error instanceof RangeError) return undefined;
+    throw error;
+  }
+}
+
+export function draftDateText(input: ParserInput, suggested: string, title?: string): string {
+  const message = input.currentMessage;
+  const titleStart = title ? message.indexOf(title) : -1;
+  const connector = /^\s*(?:到|至|[~～—]|或(?:是)?|和|跟|與|、)\s*$/;
+  const matches = [...message.matchAll(draftDatePattern)];
+  const candidates = matches.filter((match, index) => {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (title && titleStart >= 0 && start >= titleStart && end <= titleStart + title.length) return false;
+    // A range, alternative, or larger date phrase cannot supply a single draft date.
+    const previous = matches[index - 1];
+    const next = matches[index + 1];
+    return !(previous && connector.test(message.slice(previous.index + previous[0].length, start))) &&
+      !(next && connector.test(message.slice(end, next.index))) &&
+      !/(?:不是|不要|不在|排除)\s*$/.test(message.slice(0, start)) &&
+      !/^\s*(?:以前|以後|之前|之後|起(?:$|[，,。\s])|為止|(?:到|至|[~～—]|或(?:是)?)\s*(?:週|周|星期|\d{1,2}月))/.test(message.slice(end));
+  }).map(([phrase]) => phrase);
+  const proposed = suggested.trim();
+  if (candidates.includes(proposed) && resolveDraftDatePhrase(input, proposed)) return proposed;
+  const [only] = candidates;
+  return candidates.length === 1 && resolveDraftDatePhrase(input, only) ? only : "";
+}
+
 export function resolveDateRange(input: ParserInput, phrase: string): TimeRange | undefined {
   const index = input.currentMessage.indexOf(phrase);
   if (!phrase || index === -1) {

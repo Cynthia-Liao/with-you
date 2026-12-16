@@ -28,7 +28,7 @@ export class ActionSwitchWorkflow {
       return switchPrompt(this.pending.proposeSwitch(current, request));
     } catch (error) {
       if (error instanceof DraftInputError) {
-        return { type: "draft_clarification", question: error.message };
+        return { type: "draft_clarification", reason: error.message };
       }
       return error instanceof PendingActionError ? invalid() : { type: "error", source: "draft" };
     }

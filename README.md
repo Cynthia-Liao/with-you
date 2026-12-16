@@ -53,12 +53,13 @@ npm run build
 | `GEMINI_API_KEY` | 啟用自然語言入口的 Gemini API key |
 | `GEMINI_PARSER_MODEL` | 意圖解析模型 |
 | `GEMINI_GENERATOR_MODEL` | 查詢與提醒措辭模型 |
+| `RESPONSE_CONTENT_VALIDATION` | Generator 內容驗證。預設 `false`，設為 `true` 並重啟可恢復引用與內容規則。 |
 | `APP_TIMEZONE` | IANA 時區。預設 `Asia/Taipei` |
 | `REMINDER_SYNC_TIME` | 每日同步的本地時間，格式 `HH:mm`，預設 `04:00` |
 | `REMINDER_SYNC_DAYS` | 自同步當下向未來查詢的日數，預設 `7` |
 | `SQLITE_DATABASE_PATH` | SQLite 資料庫路徑，預設 `.data/with-you.sqlite` |
 
-啟動時會由 `node:sqlite` 建立資料庫、`pending_actions`、`reminders` 與索引。Scheduler 的計時器存於記憶體。請把 credentials、token、SQLite 及其附屬檔案放在 Git 忽略的路徑，並為測試使用獨立資料庫。
+啟動時會由 `node:sqlite` 初始化 `pending_actions`、`reminders`、`persona_preferences` 與既有索引，並保留原有資料。Scheduler 的計時器存於記憶體。請把 credentials、token、SQLite 及其附屬檔案放在 Git 忽略的路徑，並為測試使用獨立資料庫。
 
 ```sh
 npm start
@@ -77,6 +78,12 @@ npm start
 | 切換 | 另提出新增或刪除請求，依提示選「繼續原操作」或「取消原操作並切換」，再另外確認新操作 |
 
 日期按 Discord 訊息時間與 `APP_TIMEZONE` 解讀。指定日期區間含首末日。一般查詢採日期粒度。新增的暫行窗口為上午 08:00–12:00、下午 12:00–18:00，明確時段衝突時預設在同日 08:00–22:00 尋找空檔。標為忙碌的全天事件也佔用空檔。
+
+### 陪伴模式
+
+在 Bot 可用的伺服器文字頻道輸入 `!persona`，查看目前模式並點選按鈕。也可以直接輸入 `!persona neutral`、`!persona gentle_senior` 或 `!persona affectionate_junior`。偏好跟隨授權帳號，在不同頻道與重啟後共用。切換後，下一次排程回覆和主動提醒會讀取當前設定。
+
+設定操作與儲存契約見 [T12 人格偏好指南](docs/t12_persona_preferences.md)。回覆、提醒及手動驗收見 [T13 正式回覆生成契約](docs/t13_response_contract.md)。
 
 ## 測試
 

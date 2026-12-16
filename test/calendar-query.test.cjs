@@ -30,7 +30,7 @@ const late = {
 
 function pipeline(t, { parsed = query("今天"), items = [], listError, generated, generatorError } = {}) {
   const sequence = [];
-  const generateContent = t.mock.fn(async ({ model, config }) => {
+  const generateContent = t.mock.fn(async ({ model, contents }) => {
     sequence.push(model);
     if (model === "parser") {
       return { text: JSON.stringify(parsed) };
@@ -38,7 +38,10 @@ function pipeline(t, { parsed = query("今天"), items = [], listError, generate
     if (generatorError) {
       throw generatorError;
     }
-    return { text: JSON.stringify(generated ?? { opening: config.responseJsonSchema.properties.opening.enum[1] }) };
+    const input = JSON.parse(contents);
+    const keys = Object.keys(input.references);
+    const response = keys.length ? keys.join("\n") : "想查哪一天呢？";
+    return { text: JSON.stringify(generated ?? { response }) };
   });
   const list = t.mock.fn(async () => {
     sequence.push("calendar");
@@ -52,7 +55,7 @@ function pipeline(t, { parsed = query("今天"), items = [], listError, generate
     timezone,
     new LlmParser(llm, "parser"),
     new WorkflowManager(new CalendarService(new GoogleCalendarClient({ list }), "test-calendar")),
-    new ResponseGenerator(llm, "generator"),
+    new ResponseGenerator(llm, "generator", undefined, true),
   );
   const notify = t.mock.fn(async () => { sequence.push("notify"); });
   const send = (text) => handle({ userId: allowedUserId, channelId: "channel", messageId: "message", text, receivedAt: now }, notify);
@@ -87,20 +90,20 @@ for (const [label, currentMessage, phrase, instant, zone, start, end] of dateCas
 
 test("complete query uses two calls and renders sorted Calendar facts without sending them to Gemini", async (t) => {
   const { send, notify, generateContent, list, sequence } = pipeline(t, { items: [late, early] });
-  await send("今天有什麼行程？");
+  await send("今天的詳細行程有哪些？");
   assert.deepEqual(sequence, ["parser", "calendar", "generator", "notify"]);
   assert.equal(list.mock.calls[0].arguments[0].timeMin, "2026-12-13T16:00:00.000Z");
   assert.equal(list.mock.calls[0].arguments[0].timeMax, "2026-12-14T16:00:00.000Z");
   const [parser, generator] = generateContent.mock.calls.map((call) => call.arguments[0]);
-  assert.deepEqual(JSON.parse(parser.contents), { currentMessage: "今天有什麼行程？", now, timezone });
-  assert.deepEqual(JSON.parse(generator.contents), { result: "has_events" });
+  assert.deepEqual(JSON.parse(parser.contents), { currentMessage: "今天的詳細行程有哪些？", now, timezone });
+  assert.equal(JSON.parse(generator.contents).scenario, "query_result");
+  assert.ok(Object.hasOwn(JSON.parse(generator.contents).references, "{{agenda}}"));
   assert.notEqual(parser.config.systemInstruction, generator.config.systemInstruction);
   assert.equal(parser.config.tools, undefined);
   assert.equal(generator.config.tools, undefined);
   const [reply] = notify.mock.calls[0].arguments;
-  assert.match(reply, /幫你查到了/);
-  assert.match(reply, /看報告.*2026年12月14日 10:00 ～ 11:00/);
-  assert.match(reply, /晚餐.*2026年12月14日 18:00 ～ 19:00/);
+  assert.match(reply, /10:00–11:00.*看報告/);
+  assert.match(reply, /18:00–19:00.*晚餐/);
   assert.ok(reply.indexOf("看報告") < reply.indexOf("晚餐"));
   assert.ok(reply.includes(String.raw`\*\*晚餐\*\*`));
 });
@@ -120,7 +123,7 @@ test("successful empty result contains the empty outcome and uses the second mod
   const { send, notify, generateContent } = pipeline(t);
   await send("今天有什麼行程？");
   assert.match(notify.mock.calls[0].arguments[0], /沒有定時行程/);
-  assert.deepEqual(JSON.parse(generateContent.mock.calls[1].arguments[0].contents), { result: "empty" });
+  assert.ok(Object.hasOwn(JSON.parse(generateContent.mock.calls[1].arguments[0].contents).references, "{{days}}"));
 });
 
 for (const [message, parsed, expected] of [
@@ -141,7 +144,7 @@ for (const [message, parsed, expected] of [
     const { send, notify, list, sequence } = pipeline(t, { parsed });
     await send(message);
     assert.equal(list.mock.callCount(), 0);
-    assert.deepEqual(sequence, ["parser", "notify"]);
+    assert.deepEqual(sequence, expected.source.includes("哪一天") ? ["parser", "generator", "notify"] : ["parser", "notify"]);
     assert.match(notify.mock.calls[0].arguments[0], expected);
   });
 }
@@ -156,7 +159,7 @@ test("workflow rejects an invalid range and Calendar API failure is distinct fro
 
   const { send, notify, sequence } = pipeline(t, { listError: new Error("mock-sensitive-calendar-error") });
   await send("今天有什麼行程？");
-  assert.deepEqual(sequence, ["parser", "calendar", "notify"]);
+  assert.deepEqual(sequence, ["parser", "calendar", "generator", "notify"]);
   const [reply] = notify.mock.calls[0].arguments;
   assert.match(reply, /沒能讀取 Google Calendar/);
   assert.doesNotMatch(reply, /沒有定時行程|mock-sensitive/);
@@ -171,7 +174,7 @@ for (const options of [
     await send("今天有什麼行程？");
     assert.deepEqual(sequence, ["parser", "calendar", "generator", "notify"]);
     const [reply] = notify.mock.calls[0].arguments;
-    assert.match(reply, /^這段期間的行程如下。/);
+    assert.match(reply, /^今天/);
     assert.match(reply, /看報告[\s\S]*晚餐/);
     assert.doesNotMatch(reply, /新行程|mock-sensitive/);
   });
@@ -243,24 +246,30 @@ test("Gemini times out and bounds the total number of attempts", async (t) => {
 });
 
 test("configured handler serializes a structured request with the real SDK over mocked HTTP", async (t) => {
+  const generatorInputs = [];
   const fetch = t.mock.method(globalThis, "fetch", async (input, init) => {
     const request = new Request(input, init);
     const body = await request.json();
-    assert.match(request.url, /^https:\/\/generativelanguage\.googleapis\.com\/.*\/models\/mock-parser:generateContent$/);
+    const parser = request.url.includes("/models/mock-parser:");
+    assert.match(request.url, /^https:\/\/generativelanguage\.googleapis\.com\/.*\/models\/mock-(parser|generator):generateContent$/);
     assert.equal(body.generationConfig.responseMimeType, "application/json");
-    assert.deepEqual(body.generationConfig.responseJsonSchema.required, ["intent", "dateText"]);
+    assert.deepEqual(body.generationConfig.responseJsonSchema.required, parser ? ["intent", "dateText"] : ["response"]);
     assert.equal(body.tools, undefined);
-    return Response.json({
-      candidates: [{ content: { parts: [{ text: JSON.stringify({ intent: "needs_clarification", dateText: "" }) }] } }],
-    });
-  });
-  const handle = await setupQueryHandler("mock-gemini-key", {
-    GEMINI_PARSER_MODEL: "mock-parser", GEMINI_GENERATOR_MODEL: "mock-generator",
+    if (!parser) generatorInputs.push(JSON.parse(body.contents[0].parts[0].text));
+    const result = parser ? { intent: "needs_clarification", dateText: "" } : { response: "想查哪一天呢？" };
+    return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(result) }] } }] });
   });
   const notify = t.mock.fn(async () => {});
-  await handle({
-    userId: allowedUserId, channelId: "channel", messageId: "message", text: "幫我看看行事曆", receivedAt: now,
-  }, notify);
-  assert.equal(fetch.mock.callCount(), 1);
-  assert.match(notify.mock.calls[0].arguments[0], /哪一天/);
+  for (const settings of [{}, { RESPONSE_CONTENT_VALIDATION: "true" }]) {
+    const handle = await setupQueryHandler("mock-gemini-key", {
+      GEMINI_PARSER_MODEL: "mock-parser", GEMINI_GENERATOR_MODEL: "mock-generator", ...settings,
+    });
+    await handle({
+      userId: allowedUserId, channelId: "channel", messageId: "message", text: "幫我看看行事曆", receivedAt: now,
+    }, notify);
+    assert.match(notify.mock.calls.at(-1).arguments[0], /哪一天/);
+  }
+  assert.equal(fetch.mock.callCount(), 4);
+  assert.equal(generatorInputs[0].businessResult.type, "clarification");
+  assert.equal(generatorInputs[1].scenario, "clarification");
 });

@@ -189,7 +189,7 @@ test("分頁候選按時間排序，正規化關鍵字並以自然語言選唯�
   assert.equal(app.current().payload.targetEventId, eventId);
   assert.equal(app.get.mock.callCount(), 1);
   assert.equal(app.get.mock.calls[0].arguments[0].eventId, eventId);
-  assert.match(notify.mock.calls[0].arguments[0], /PA PER 會議.*15:00 ～ 16:00/);
+  assert.match(notify.mock.calls[0].arguments[0], /PA PER 會議.*下午三點到四點/);
   assert.equal(app.deleteEvent.mock.callCount(), 0);
 });
 

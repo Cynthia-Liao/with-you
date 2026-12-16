@@ -3,9 +3,12 @@ const { test } = require("node:test");
 const { CalendarService } = require("../dist/calendar/calendar-service");
 const { GoogleCalendarClient } = require("../dist/calendar/google-calendar-client");
 const { durationMinutes, eventEnd, eventStart, mergeBusy, overlaps, subtractBusy } = require("../dist/calendar/time");
+const { LlmClient } = require("../dist/llm/client");
 const { LlmParser } = require("../dist/llm/parser");
 const { ResponseGenerator } = require("../dist/llm/response-generator");
 const { PendingActionWorkflow } = require("../dist/pending/workflow");
+const { ActionSwitchWorkflow } = require("../dist/query/action-switch-workflow");
+const { ConfirmationWorkflow } = require("../dist/query/confirmation-workflow");
 const { CreateEventWorkflow } = require("../dist/query/create-workflow");
 const { createMessageHandler } = require("../dist/query/message-handler");
 const { WorkflowManager } = require("../dist/query/workflow-manager");
@@ -23,11 +26,11 @@ const command = (intent, fields = {}, dateText = "") => ({
 const exact = command("create_event", { title: "讀 paper", startTime: "15:00", endTime: "17:00" }, "明天");
 const preference = command("create_event", { title: "讀 paper", dayPeriod: "下午", durationText: "兩個小時" }, "明天");
 
-function fixture(t, initialBusy = []) {
+function fixture(t, initialBusy = [], initialTime = now) {
   const database = new DatabaseClient(":memory:");
   t.after(() => database.close());
   const repository = new PendingActionRepository(database);
-  let timestamp = Date.parse(now);
+  let timestamp = Date.parse(initialTime);
   let busy = initialBusy;
   let error;
   const pending = new PendingActionWorkflow(repository, () => new Date(timestamp));
@@ -257,14 +260,14 @@ test("自然語言 Handler 整合 Parser、Calendar、Pending Action 和確認�
     { intent: "select_slot", dateText: "", fields: { startTime: "三點半" } },
     { intent: "confirm_draft", dateText: "" },
   ];
-  const llm = { async generateJson() { return sequence.shift(); } };
+  const llm = { async generateJson(model) { return model === "parser" ? sequence.shift() : {}; } };
   const send = t.mock.fn(async () => {});
   const handler = createMessageHandler(zone, new LlmParser(llm, "parser"), app.workflow, new ResponseGenerator(llm, "writer"), app.repository);
   for (const text of ["幫我安排明天下午兩小時讀 paper", "三點半", "確認"]) {
     await handler({ ...owner, text, receivedAt: now }, send);
   }
   assert.match(send.mock.calls[0].arguments[0], /可容納 2 小時/);
-  assert.match(send.mock.calls[1].arguments[0], /讀 paper[\s\S]*2026年12月15日 15:30 ～ 17:30/);
+  assert.match(send.mock.calls[1].arguments[0], /讀 paper[\s\S]*下午三點半到五點半/);
   assert.match(send.mock.calls[2].arguments[0], /保留待確認草稿/);
   assert.equal(app.current().status, "AWAITING_CONFIRMATION");
   assert.equal(app.current().executionResult, null);
@@ -292,7 +295,7 @@ test("回放 Gemini 新增回應：可從有時長插在中間的原文驗證標
     new ResponseGenerator(), app.repository);
   const notify = t.mock.fn(async () => {});
   await handle({ ...owner, receivedAt: now, text: "幫我安排明天下午一點讀兩個小時的 paper" }, notify);
-  assert.match(notify.mock.calls[0].arguments[0], /讀 paper[\s\S]*13:00 ～ 15:00/);
+  assert.match(notify.mock.calls[0].arguments[0], /讀 paper[\s\S]*下午一點到三點/);
   assert.equal(app.current().status, "AWAITING_CONFIRMATION");
   assert.equal(app.query.mock.callCount(), 1);
   const inventedTitle = new LlmParser({ async generateJson() {
@@ -373,7 +376,7 @@ test("回放 Gemini 新增回應：讀取 Pending Action 失敗與 Parser 失敗
   const notify = t.mock.fn(async () => {});
   await handle({ ...owner, receivedAt: now, text: "幫我安排讀 paper 的行程" }, notify);
   const [reply] = notify.mock.calls[0].arguments;
-  assert.match(reply, /沒能處理行程草稿/);
+  assert.match(reply, /沒能處理行程資料/);
   assert.doesNotMatch(reply, /解析|test-private/);
   assert.equal(parse.mock.callCount(), 0);
   assert.equal(handleParsed.mock.callCount(), 0);
@@ -407,4 +410,249 @@ test("衝突搜尋無結果後調整時長，沿用同日暫行窗口重新搜�
   assert.equal(app.current().payload.preferredTimeRange, undefined);
   const updated = await app.run(command("update_draft", { durationText: "一小時" }));
   assert.deepEqual(updated.slots, [range("15:00", "16:00")]);
+});
+
+for (const [reply, rawFields, expected] of [
+  ["早上", { dayPeriod: "早上" }, "07:00"],
+  ["上午", { dayPeriod: "上午" }, "07:00"],
+  ["晚上", { dayPeriod: "晚上" }, "19:00"],
+  ["早上七點", { startTime: "早上七點" }, "07:00"],
+]) {
+  test(`七點後補「${reply}」承接原草稿並追問時長`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.parse(now) });
+    const app = fixture(t);
+    const results = [
+      { intent: "create_event", dateText: "明天", fields: { title: "看論文" } },
+      { intent: "update_draft", dateText: "", fields: { startTime: "七點" } },
+      { intent: "update_draft", dateText: "", fields: { startTime: "08:00" } },
+      { intent: "update_draft", dateText: "後天", fields: rawFields },
+    ];
+    const generateJson = t.mock.fn(async () => results.shift());
+    const notify = t.mock.fn(async () => {});
+    const handler = createMessageHandler(zone, new LlmParser({ generateJson }, "parser"),
+      app.workflow, new ResponseGenerator(), app.repository);
+    const send = (text) => handler({ ...owner, receivedAt: new Date().toISOString(), text }, notify);
+    await send("幫我安排明天看論文");
+    const first = app.current();
+    app.advance(1000);
+    t.mock.timers.tick(1000);
+    await send("七點");
+    const waiting = app.current();
+    assert.equal(waiting.id, first.id);
+    assert.deepEqual(waiting.payload.timeHints, { startTime: "七點" });
+    assert.match(notify.mock.calls.at(-1).arguments[0], /早上七點.*晚上七點/);
+
+    await send(reply);
+    assert.deepEqual(app.current(), waiting);
+
+    app.advance(1000);
+    t.mock.timers.tick(1000);
+    await send(reply);
+    const updated = app.current();
+    assert.equal(updated.id, waiting.id);
+    assert.equal(updated.version, waiting.version + 1);
+    assert.ok(Date.parse(updated.expiresAt) > Date.parse(waiting.expiresAt));
+    assert.equal(updated.status, "COLLECTING");
+    assert.equal(updated.payload.title, "看論文");
+    assert.equal(updated.payload.localDate, "2026-12-15");
+    assert.equal(updated.payload.startTime, instant(expected));
+    assert.equal(updated.payload.endTime, undefined);
+    assert.equal(updated.payload.timeHints, undefined);
+    assert.match(notify.mock.calls.at(-1).arguments[0], /多久|幾點結束/);
+    assert.deepEqual(generateJson.mock.calls.at(-1).arguments[2].activePendingAction, {
+      actionType: "create", status: "COLLECTING", clockPeriod: { field: "startTime", text: "七點" },
+    });
+    assert.equal(app.query.mock.callCount(), 0);
+    assert.equal(generateJson.mock.callCount(), 4);
+  });
+}
+
+test("dayPeriod validates original text and the known aliases before normalizing", async () => {
+  const parse = (currentMessage, dayPeriod) => new LlmParser({
+    generateJson: async () => ({ intent: "update_draft", dateText: "", fields: { dayPeriod } }),
+  }, "mock").parse({ currentMessage, now, timezone: zone });
+  assert.equal((await parse("早上", "早上")).fields.dayPeriod, "上午");
+  assert.equal((await parse("晚上", "晚上")).fields.dayPeriod, "下午");
+  await assert.rejects(parse("早上", "上午"), /lacks original text/);
+  await assert.rejects(parse("午夜", "午夜"), /lacks original text/);
+});
+
+const discordTurns = [
+  "哥哥我明天有什麼行程嗎",
+  "好耶，那可以幫我在早上七點安排讀paper嗎",
+  "明天早上七點",
+  "明天早上八點",
+  "讀paper",
+  "取消",
+];
+
+// Parser JSON captured during the Gemini isolation run.
+const geminiDraftReplay = [
+  '{"intent":"query_events","dateText":"明天"}',
+  '{"intent":"create_event","dateText":"早上","fields":{"title":"讀paper","startTime":"七點","dayPeriod":"早上"}}',
+  '{"intent":"update_draft","dateText":"","fields":{"startTime":"早上七點","dayPeriod":"早上"}}',
+  '{"intent":"query_events","dateText":"明天早上八點"}',
+  '{"intent":"create_event","dateText":"","fields":{"title":"讀paper"}}',
+  '{"intent":"cancel_draft","dateText":""}',
+];
+
+const controlDraftReplay = [
+  geminiDraftReplay[0],
+  '{"intent":"create_event","dateText":"","fields":{"title":"讀paper","startTime":"早上七點"}}',
+  '{"intent":"update_draft","dateText":"","fields":{"startTime":"早上七點"}}',
+  '{"intent":"update_draft","dateText":"","fields":{"startTime":"早上八點"}}',
+  '{"intent":"update_draft","dateText":"","fields":{"title":"讀paper"}}',
+  geminiDraftReplay[5],
+];
+
+for (const [name, rawTurns, switched] of [
+  ["固定控制組", controlDraftReplay, false],
+  ["Gemini 原始解析輸出", geminiDraftReplay, true],
+]) {
+  test(`${name}回放 Discord 六輪：保存草稿、補日期、改開始時間、只追問缺項並取消`, async (t) => {
+    const firstMessageAt = "2026-12-16T04:00:00.000Z";
+    t.mock.timers.enable({ apis: ["Date"], now: Date.parse(firstMessageAt) });
+    const app = fixture(t, [], firstMessageAt);
+    const create = new CreateEventWorkflow(app.calendar, app.pending);
+    const confirmation = new ConfirmationWorkflow(owner.userId, app.repository, app.pending,
+      async () => assert.fail("未確認的草稿不得取得 Calendar 寫入介面"), create);
+    const switching = new ActionSwitchWorkflow(owner.userId, app.pending, create);
+    const manager = new WorkflowManager(app.calendar, create, confirmation, undefined, switching);
+    const handleParsed = t.mock.method(manager, "handleParsed");
+    let turn = 0;
+    const requests = t.mock.fn(async ({ model, contents }) => {
+      if (model === "parser") return { text: rawTurns[turn] };
+      const scenario = JSON.parse(contents).businessResult.type;
+      const replies = {
+        query_result: "明天沒有定時行程。",
+        switch_prompt: "要繼續原操作，還是切換到新操作？",
+        draft_notice: "這次的操作已經取消了，沒有對行程做更動。",
+        draft_missing: "嗯，哥哥在。妳想把哪個行程排進來呢？告訴我日期和時間。",
+      };
+      return { text: JSON.stringify({ response: replies[scenario] }) };
+    });
+    const client = new LlmClient({ generateContent: requests });
+    const handler = createMessageHandler(zone, new LlmParser(client, "parser"), manager,
+      new ResponseGenerator(client, "generator"), app.repository);
+    const notify = t.mock.fn(async () => {});
+    const states = [];
+    for (const [index, text] of discordTurns.entries()) {
+      turn = index;
+      await handler({ ...owner, messageId: String(index), receivedAt: new Date().toISOString(), text }, notify);
+      states.push(app.current());
+      t.mock.timers.tick(15_000);
+      app.advance(15_000);
+    }
+    assert.equal(states[0], undefined);
+    assert.deepEqual(states[1].payload, { title: "讀paper", timeHints: switched
+      ? { startTime: "七點", dayPeriod: "上午" } : { startTime: "早上七點" } });
+    for (const [index, startTime] of [
+      [2, "2026-12-16T23:00:00.000Z"],
+      [3, "2026-12-17T00:00:00.000Z"],
+      [4, "2026-12-17T00:00:00.000Z"],
+    ]) {
+      assert.equal(states[index].id, states[1].id);
+      assert.deepEqual(states[index].payload, { title: "讀paper", localDate: "2026-12-17", startTime });
+    }
+    assert.equal(states[4].version, states[3].version + Number(switched));
+    assert.equal(Boolean(states[4].pendingSwitch), switched);
+    assert.equal(states[5], undefined);
+    const cancelled = app.repository.get(states[1].id);
+    assert.equal(cancelled.status, "CANCELLED");
+    assert.deepEqual(cancelled.payload, states[3].payload);
+    assert.equal(handleParsed.mock.calls[3].arguments[0].intent, "update_draft");
+
+    const replies = notify.mock.calls.map(({ arguments: [reply] }) => reply);
+    assert.equal(replies[0], "明天沒有定時行程。");
+    assert.equal(replies[1], "還需要日期，可以補充一下嗎？");
+    assert.equal(replies[2], "明天早上七點開始，預計多久，或幾點結束呢？");
+    assert.equal(replies[3], "明天早上八點開始，預計多久，或幾點結束呢？");
+    assert.match(replies[4], switched ? /切換/ : /早上八點開始，預計多久/);
+    assert.match(replies[5], /取消/);
+    assert.equal(requests.mock.calls.filter(({ arguments: [request] }) => request.model === "parser").length, 6);
+    assert.equal(requests.mock.calls.some(({ arguments: [request] }) =>
+      JSON.parse(request.contents).businessResult?.type === "draft_missing"), false);
+    assert.equal(app.list.mock.callCount(), 1);
+    assert.equal(app.query.mock.callCount(), 0);
+  });
+}
+
+test("草稿日期只從本輪擷取合法單日，無效日期保留獨立驗證的欄位", async () => {
+  const fields = { title: "讀paper", startTime: "早上七點" };
+  const parse = (currentMessage, dateText, overrides = {}) => new LlmParser({
+    generateJson: async () => ({ intent: "create_event", dateText, fields: { ...fields, ...overrides } }),
+  }, "mock").parse({ currentMessage, now, timezone: zone });
+  for (const [input, proposed, expected] of [
+    ["安排早上七點讀paper", "早上", ""],
+    ["安排早上七點讀paper", "明天", ""],
+    ["安排到明天早上七點讀paper", "", "明天"],
+    ["安排下週一早上七點讀paper", "早上", "下週一"],
+    ["安排 2027/2/3 早上七點讀paper", "", "2027/2/3"],
+    ["安排 2027-02-30 早上七點讀paper", "2027-02-30", ""],
+    ["安排大後天早上七點讀paper", "後天", ""],
+    ["安排下下週一早上七點讀paper", "下週一", ""],
+    ["安排明天或後天早上七點讀paper", "明天", ""],
+  ]) {
+    assert.deepEqual(await parse(input, proposed), command("create_event", fields, expected));
+  }
+  assert.equal((await parse("安排早上七點讀《明天》", "明天", { title: "讀《明天》" })).dateText, "");
+  assert.equal((await parse("安排明天起床，早上七點", "明天", { title: "起床" })).dateText, "明天");
+  assert.equal((await parse("安排2026-12-17T23:00:00Z讀paper", "", { startTime: "2026-12-17T23:00:00Z" })).dateText, "");
+  await assert.rejects(parse("安排早上七點讀paper", "早上", { startTime: "早上八點" }), /lacks original text/);
+});
+
+test("恢復誤放到日期欄的時段時，只採用原文中的連續時刻", async (t) => {
+  const app = fixture(t);
+  const parser = new LlmParser({ generateJson: async () => ({ intent: "create_event", dateText: "早上",
+    fields: { title: "讀paper", startTime: "七點" } }) }, "mock");
+  const parse = (currentMessage) => parser.parse({ currentMessage, now, timezone: zone });
+  const extracted = await parse("好耶，那可以幫我在早上七點安排讀paper嗎");
+  assert.equal(extracted.dateText, "");
+  assert.equal(extracted.fields.startTime, "早上七點");
+  assert.equal((await parse("安排七點讀paper")).fields.startTime, "七點");
+  assert.equal((await parse("早上看書，再安排七點讀paper")).fields.startTime, "七點");
+  assert.equal((await parse("安排早上七點半讀paper")).fields.startTime, "七點");
+  await app.run(extracted);
+  assert.deepEqual((await app.run(command("update_draft", {}, "明天"))).fields, ["結束時間或時長"]);
+  assert.equal(app.current().payload.startTime, instant("07:00"));
+});
+
+test("草稿中的日期與時刻補充不覆寫真正的查詢意圖或其他操作", async () => {
+  const active = { actionType: "create", status: "COLLECTING" };
+  const parse = (currentMessage, dateText, activePendingAction = active) => new LlmParser({
+    generateJson: async () => ({ intent: "query_events", dateText }),
+  }, "mock").parse({ currentMessage, now, timezone: zone, activePendingAction });
+  assert.equal((await parse("明天早上八點有什麼行程", "明天早上八點")).intent, "needs_clarification");
+  assert.equal((await parse("明天有什麼行程", "明天")).intent, "query_events");
+  assert.equal((await parse("明天早上八點", "明天早上八點", { ...active, switchTo: "delete" })).intent, "needs_clarification");
+  assert.equal((await parse("明天早上八點", "明天早上八點", { actionType: "delete", status: "COLLECTING" })).intent,
+    "needs_clarification");
+  const end = await parse("明天早上八點", "明天早上八點", { ...active, clockPeriod: { field: "endTime", text: "八點" } });
+  assert.deepEqual(end, command("update_draft", { endTime: "早上八點" }, "明天"));
+});
+
+test("Gemini 429／503 用盡既有重試後保留活動草稿，下一次可繼續補充", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(now) });
+  const app = fixture(t);
+  await app.run(command("create_event", { title: "讀paper", startTime: "早上七點" }, "明天"));
+  const existing = app.current();
+  const attempts = [429, 503];
+  const generateContent = t.mock.fn(async () => {
+    if (attempts.length) throw Object.assign(new Error("simulated provider error"), { status: attempts.shift() });
+    return { text: '{"intent":"update_draft","dateText":"","fields":{"startTime":"早上八點"}}' };
+  });
+  const handler = createMessageHandler(zone, new LlmParser(new LlmClient({ generateContent }), "parser"),
+    app.workflow, new ResponseGenerator(), app.repository);
+  const notify = t.mock.fn(async () => {});
+  const send = () => handler({ ...owner, receivedAt: now, text: "早上八點" }, notify);
+  await send();
+  assert.equal(generateContent.mock.callCount(), 2);
+  assert.deepEqual(app.current(), existing);
+  assert.match(notify.mock.calls[0].arguments[0], /沒能解析/);
+  await send();
+  assert.equal(generateContent.mock.callCount(), 3);
+  assert.equal(app.current().id, existing.id);
+  assert.deepEqual(app.current().payload, { title: "讀paper", localDate: "2026-12-15", startTime: instant("08:00") });
+  assert.match(notify.mock.calls[1].arguments[0], /早上八點.*多久/);
+  assert.equal(app.query.mock.callCount(), 0);
 });

@@ -5,7 +5,7 @@ import type { TimeRange } from "../calendar/types";
 import { isDeepStrictEqual } from "node:util";
 import type { CreateEventPayload, PendingAction } from "../pending/types";
 import { PendingActionError, type PendingActionWorkflow } from "../pending/workflow";
-import { assignTimes, DraftInputError, editDraft } from "./create-draft";
+import { assignTimes, DraftInputError, editDraft, pendingClockPeriod } from "./create-draft";
 import type { CreateCommand, CreateResponse, MessageInput, ResponseContext } from "./types";
 
 type CreateAction = Extract<PendingAction, { actionType: "create" }>;
@@ -25,7 +25,7 @@ export class CreateEventWorkflow {
       return await this.handleTurn(command, timezone, turn);
     } catch (error) {
       if (error instanceof DraftInputError) {
-        return { type: "draft_clarification", question: error.message };
+        return { type: "draft_clarification", reason: error.message };
       }
       if (error instanceof PendingActionError) {
         if (error.code === "ACTIVE_EXISTS") return notice("blocked");
@@ -69,7 +69,7 @@ export class CreateEventWorkflow {
         return this.selectSlot(saved, command, timezone, message.receivedAt);
       case "resolve_ambiguity":
         if (!command.fields.resolution) {
-          return { type: "draft_clarification", question: "請說明要保留原時長、原開始或原結束時間。" };
+          return { type: "draft_clarification", reason: "resolution_choice" };
         }
         break;
     }
@@ -77,15 +77,18 @@ export class CreateEventWorkflow {
     const { payload, question } = editDraft(saved.payload, command.fields, command.dateText, message.receivedAt, timezone);
     const edited = !isDeepStrictEqual(saved.payload, payload);
     const current = edited ? this.invalidate(saved, payload) : saved;
-    if (question) return { type: "draft_clarification", question };
+    if (question) return this.resume(current, timezone, question);
     if (!edited && current.status !== "COLLECTING") {
-      return { type: "draft_clarification", question: "請提供要補充的資料，或說明要修改哪個欄位。" };
+      return { type: "draft_clarification", reason: "draft_update" };
     }
     return this.evaluate(current, timezone);
   }
 
   resume(action: CreateAction, timezone: string, question?: string): Promise<ResponseContext> {
-    return question ? Promise.resolve({ type: "draft_clarification", question }) : this.evaluate(action, timezone);
+    if (!question) return this.evaluate(action, timezone);
+    const clock = question === "clock_period" ? pendingClockPeriod(action.payload, timezone) : undefined;
+    return Promise.resolve({ type: "draft_clarification", reason: question,
+      ...(clock && { clockChoices: { times: clock.times, timezone } }) });
   }
 
   async present(action: CreateAction, timezone: string): Promise<ResponseContext> {
@@ -97,7 +100,7 @@ export class CreateEventWorkflow {
     if (status === "AWAITING_SELECTION" && candidateSlots && durationMinutes) {
       return { type: "draft_slots", slots: candidateSlots, duration: durationMinutes, version, timezone };
     }
-    return { type: "draft_clarification", question: "請繼續補充原本草稿的名稱、日期或時段。" };
+    return { type: "draft_clarification", reason: "resume_draft" };
   }
 
   async refreshAfterConflict(action: CreateAction, range: TimeRange, timezone: string): Promise<ResponseContext> {
@@ -144,21 +147,22 @@ export class CreateEventWorkflow {
 
   private async evaluate(action: CreateAction, timezone: string): Promise<ResponseContext> {
     const payload = action.payload;
-    const { title, startTime, endTime, durationMinutes, localDate: date, preferredTimeRange } = payload;
+    const { title, startTime, endTime, durationMinutes, localDate: date, preferredTimeRange, timeHints } = payload;
     const requestedSearch = preferredTimeRange ?? payload.conflictSearchRange;
     if (payload.pendingClarification) {
-      return { type: "draft_clarification", question: "請先回答要保留的時間資訊，或提供新的完整起訖。" };
+      return { type: "draft_clarification", reason: "awaiting_resolution" };
     }
     const missing: string[] = [];
     if (!title) missing.push("行程名稱");
     if (!date) missing.push("日期");
     if (startTime || endTime) {
       if (!startTime || !endTime) missing.push(startTime ? "結束時間或時長" : "開始時間或時長");
-    } else {
+    } else if (date || !timeHints) {
       if (!requestedSearch) missing.push("確切時間或偏好範圍");
       if (requestedSearch && !durationMinutes) missing.push("活動時長");
     }
-    if (missing.length) return { type: "draft_missing", fields: missing };
+    if (missing.length) return { type: "draft_missing", fields: missing,
+      ...(startTime && { knownStart: { time: startTime, timezone } }) };
 
     if (startTime && endTime && title) {
       const range = { start: startTime, end: endTime };
@@ -174,7 +178,7 @@ export class CreateEventWorkflow {
       }
       const search = preferredTimeRange ?? windowFor(localDate(startTime, timezone), timezone, "conflict");
       if (search && durationMinutes) return this.findSlots(action, search, durationMinutes, timezone, range);
-      return { type: "draft_clarification", question: "這個時段已有行程，請提供其他搜尋範圍。" };
+      return { type: "draft_clarification", reason: "conflict_range" };
     }
     if (requestedSearch && durationMinutes) {
       return this.findSlots(action, requestedSearch, durationMinutes, timezone);

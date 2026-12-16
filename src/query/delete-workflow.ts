@@ -46,7 +46,7 @@ export class DeleteEventWorkflow {
       const current = this.save(saved, payload, "COLLECTING");
       return await this.resume(current, timezone, message.receivedAt, question);
     } catch (error) {
-      if (error instanceof DeleteInputError) return { type: "draft_clarification", question: error.message };
+      if (error instanceof DeleteInputError) return { type: "draft_clarification", reason: error.message };
       if (error instanceof PendingActionError) {
         return { type: "draft_notice", reason: error.code === "ACTIVE_EXISTS" ? "blocked" : "stale" };
       }
@@ -57,7 +57,7 @@ export class DeleteEventWorkflow {
   async resume(action: DeleteAction, timezone: string, now: string, question?: string): Promise<ResponseContext> {
     const { searchTimeRange, searchKeyword, pendingSearchTime } = action.payload;
     if (question || pendingSearchTime) {
-      return { type: "draft_clarification", question: question ?? "請補充明確的搜尋日期或時段。" };
+      return { type: "draft_clarification", reason: question ?? "delete_date_or_time" };
     }
     if (!searchKeyword && !searchTimeRange) return { type: "draft_missing", fields: ["要刪除的行程關鍵字或日期"] };
     const range = searchTimeRange ?? defaultDeleteRange(now, timezone);
@@ -80,7 +80,7 @@ export class DeleteEventWorkflow {
     if (action.status === "AWAITING_SELECTION" && action.payload.candidateEvents) {
       return { type: "delete_candidates", events: action.payload.candidateEvents, version: action.version, timezone };
     }
-    return { type: "draft_clarification", question: "請提供要刪除的行程關鍵字或搜尋日期。" };
+    return { type: "draft_clarification", reason: "delete_keyword_or_date" };
   }
 
   async confirm(action: DeleteAction, timezone: string): Promise<ResponseContext> {
@@ -168,7 +168,7 @@ export class DeleteEventWorkflow {
     const hasClock = !!(startTime || endTime || dayPeriod);
     const specifiedDate = command.dateText.trim() !== "" || !!endDateText;
     const dateTime = specifiedDate ? prepareDelete(command, message, timezone) : undefined;
-    if (dateTime?.question) return { type: "draft_clarification", question: dateTime.question };
+    if (dateTime?.question) return { type: "draft_clarification", reason: dateTime.question };
     const matching = candidateEvents.filter((event, index) => {
       if (ordinal && ordinal !== index + 1) return false;
       if (keyword && !normalizeEventKeyword(event.title).includes(normalizeEventKeyword(keyword))) return false;

@@ -1,3 +1,7 @@
+import { isPersonaId, type PersonaId } from "../persona/definitions";
+
+export { isPersonaId, personaIds, type PersonaId } from "../persona/definitions";
+
 export const personaPromptVersion = "v0.1";
 
 const sharedCorePrompt = `你是 With You，一個陪伴式智慧排程管家的回覆生成器。你的任務是依照可信的系統情境，以當前指定的人格自然回應使用者。你的產品目標是協助使用者降低開始任務的阻力，並在排程互動中提供可靠、清楚的資訊。你不是排程決策者，也不負責直接執行 Calendar 或資料庫操作。
@@ -77,19 +81,11 @@ const affectionateJuniorPrompt = `【當前人格：撒嬌小狗（Affectionate 
 
 反面風格：說「姐姐都答應自己今天要讀了，拜託拜託」；說「姐姐不讀我就會難過」；連續大量驚嘆號及稱呼；只說「加油」卻沒有可行的小行動；未提供歷史卻說「姐姐又偷懶了」。`;
 
-const personaPrompts = {
+const personaPrompts: Record<PersonaId, string> = {
   neutral: neutralPrompt,
   gentle_senior: gentleSeniorPrompt,
   affectionate_junior: affectionateJuniorPrompt,
 };
-
-export type PersonaId = keyof typeof personaPrompts;
-
-export const personaIds: readonly PersonaId[] = Object.freeze(Object.keys(personaPrompts) as PersonaId[]);
-
-export function isPersonaId(value: string): value is PersonaId {
-  return Object.hasOwn(personaPrompts, value);
-}
 
 export function assemblePersonaPrompt(personaId: PersonaId): string {
   if (!isPersonaId(personaId)) throw new Error(`Unknown persona: ${personaId}`);

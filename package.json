@@ -10,7 +10,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "start": "node --env-file-if-exists=.env dist/index.js",
-    "test": "npm run build && node test/discord-smoke.test.cjs && node test/calendar-read.test.cjs && node test/calendar-query.test.cjs && node test/pending-action.test.cjs && node test/create-event-draft.test.cjs && node test/calendar-confirmation.test.cjs && node test/reminder.test.cjs && node test/calendar-delete.test.cjs && node test/system-integration.test.cjs && node test/persona-evaluation.test.cjs",
+    "test": "npm run build && node test/discord-smoke.test.cjs && node test/calendar-read.test.cjs && node test/calendar-query.test.cjs && node test/pending-action.test.cjs && node test/create-event-draft.test.cjs && node test/calendar-confirmation.test.cjs && node test/reminder.test.cjs && node test/calendar-delete.test.cjs && node test/system-integration.test.cjs && node test/persona-evaluation.test.cjs && node test/persona-preference.test.cjs && node test/persona-runtime.test.cjs",
     "test:pending": "npm run build && node test/pending-action.test.cjs",
     "test:create-draft": "npm run build && node test/create-event-draft.test.cjs",
     "test:confirmation": "npm run build && node test/calendar-confirmation.test.cjs",
@@ -19,7 +19,8 @@
     "calendar:list": "node --env-file-if-exists=.env dist/calendar/cli.js list",
     "test:delete": "npm run build && node test/calendar-delete.test.cjs",
     "test:integration": "npm run build && node test/system-integration.test.cjs",
-    "persona:evaluate": "node --env-file-if-exists=.env dist/evaluation/persona-evaluation.js"
+    "persona:evaluate": "node --env-file-if-exists=.env dist/evaluation/persona-evaluation.js",
+    "persona:compare": "node --env-file-if-exists=.env dist/evaluation/persona-runtime-comparison.js"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",

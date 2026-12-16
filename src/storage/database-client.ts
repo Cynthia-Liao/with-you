@@ -65,6 +65,11 @@ export class DatabaseClient {
         ) STRICT;
         CREATE INDEX IF NOT EXISTS reminders_pending_by_event
           ON reminders (calendar_id, event_id) WHERE status = 'PENDING';
+        CREATE TABLE IF NOT EXISTS persona_preferences (
+          user_id TEXT PRIMARY KEY NOT NULL,
+          persona_id TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
       `));
     } catch {
       this.close();

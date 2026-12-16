@@ -37,7 +37,7 @@ export function prepareDelete(
   const criteria = { ...deleteCriteria(previous), ...(searchKeyword && { searchKeyword }) };
   const dateText = command.dateText.trim();
   if (!dateText && !startTime && !endTime && !endDateText && !dayPeriod) {
-    return { payload: criteria, ...(criteria.pendingSearchTime && { question: "請補充明確的搜尋日期或時段。" }) };
+    return { payload: criteria, ...(criteria.pendingSearchTime && { question: "delete_date_or_time" }) };
   }
 
   const now = message.receivedAt;
@@ -53,20 +53,20 @@ export function prepareDelete(
     try {
       date = dateText ? resolveDate(dateText, today)?.toString() : inherited.localDate ?? (oldDay === oldEnd ? oldDay : undefined);
       endDate = endDateText ? resolveDate(endDateText.trim(), today)?.toString() : inherited.endDate;
-      if (!date || (endDateText && !endDate)) throw new DeleteInputError("請提供這個時段的明確日期。");
+      if (!date || (endDateText && !endDate)) throw new DeleteInputError("delete_time_date");
       const searchTimeRange = resolveClockRange(date, timezone, times.startTime, times.endTime, times.dayPeriod, endDate);
       return { payload: { searchKeyword, searchTimeRange } };
     } catch (error) {
       if (!(error instanceof RangeError || error instanceof DeleteInputError)) throw error;
       return { payload: { searchKeyword, pendingSearchTime: { ...times, localDate: date, endDate } },
-        question: error instanceof DeleteInputError ? error.message : "請提供有效的搜尋日期。" };
+        question: error instanceof DeleteInputError ? error.message : "delete_valid_date" };
     }
   }
 
   const searchTimeRange = resolveDateRange({ currentMessage: message.text, now, timezone }, dateText);
   return searchTimeRange
     ? { payload: { searchKeyword, searchTimeRange } }
-    : { payload: { searchKeyword, pendingSearchTime: {} }, question: "請提供完整的搜尋日期或起訖日期。" };
+    : { payload: { searchKeyword, pendingSearchTime: {} }, question: "delete_date_range" };
 }
 
 export function defaultDeleteRange(now: string, timezone: string): TimeRange {
@@ -91,5 +91,5 @@ export function resolveClockRange(date: string, timezone: string, startTime?: st
       return range;
     }
   }
-  throw new DeleteInputError("請提供明確時刻或起訖時間，例如「明天 14:00 到 15:00」。");
+  throw new DeleteInputError("delete_clock");
 }
