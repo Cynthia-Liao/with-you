@@ -95,11 +95,12 @@ export class ReminderService {
     if (tooLate()) return { status: "CANCELLED", errorCode: "MISSED_DEADLINE" };
     let content: string;
     try {
+      const now = this.clock();
       content = await this.generator.generate({
         type: "reminder", title: event.title, startTime: job.eventStartTime, reminderType: job.reminderType,
-        minutesUntilStart: Math.max(0, Math.ceil((Date.parse(job.eventStartTime) - this.clock()) / 60_000)),
+        minutesUntilStart: Math.max(0, Math.ceil((Date.parse(job.eventStartTime) - now) / 60_000)),
         timezone: this.timezone,
-      });
+      }, { now });
     } catch {
       return { status: "FAILED", errorCode: "REMINDER_FORMAT_FAILED" };
     }

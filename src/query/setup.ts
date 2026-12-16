@@ -5,6 +5,7 @@ import type { ChannelNotifier } from "../discord/notification-service";
 import { LlmClient } from "../llm/client";
 import { LlmParser } from "../llm/parser";
 import { ResponseGenerator } from "../llm/response-generator";
+import type { PersonaPreferenceService } from "../persona/preference-service";
 import { Scheduler } from "../reminder/scheduler";
 import { ReminderService } from "../reminder/service";
 import { ReminderSync } from "../reminder/sync";
@@ -35,6 +36,7 @@ interface PendingDependencies {
   workflow: PendingActionWorkflow;
   allowedUserId: string;
   reminderRepository?: ReminderRepository;
+  personaPreferences?: Pick<PersonaPreferenceService, "getCurrentPersonaId">;
 }
 
 export async function setupCalendarHandlers(apiKey: string | undefined, env: NodeJS.ProcessEnv, pending?: PendingDependencies) {
@@ -68,7 +70,7 @@ export async function setupCalendarHandlers(apiKey: string | undefined, env: Nod
     async checkConflict(range) { return (await getCalendar()).checkConflict(range); },
     async findAvailableSlots(range, duration) { return (await getCalendar()).findAvailableSlots(range, duration); },
   };
-  const generator = new ResponseGenerator(client, generatorModel);
+  const generator = new ResponseGenerator(client, generatorModel, pending?.personaPreferences);
   const reminderRepository = pending?.reminderRepository;
   const scheduler = reminderRepository && new Scheduler();
   const syncPolicy = scheduler && readReminderSyncPolicy(env, timezone);
@@ -79,7 +81,7 @@ export async function setupCalendarHandlers(apiKey: string | undefined, env: Nod
       const current = await getCalendar();
       if (current.calendarId !== calendarId) throw new Error("Reminder calendar unavailable.");
       return current.getEvent(eventId, true);
-    }, generator, async (channelId, content, nonce) => {
+    }, { generate: (context, audience) => generator.generate(context, { ...audience, userId: pending.allowedUserId }) }, async (channelId, content, nonce) => {
       if (!notifyChannel) throw new Error("Reminder notification unavailable.");
       await notifyChannel(channelId, content, nonce);
     }, timezone));
@@ -100,7 +102,7 @@ export async function setupCalendarHandlers(apiKey: string | undefined, env: Nod
   const recoverOperations = () => confirmation?.recover(timezone, async (action, context) => {
     if (!notifyChannel) return;
     const controls = controlsFor(context);
-    await notifyChannel(action.channelId, await generator.generate(context), undefined, controls);
+    await notifyChannel(action.channelId, await generator.generate(context, { userId: action.userId }), undefined, controls);
     delivered(controls);
   });
   const handleMessage = client && parserModel
@@ -117,6 +119,7 @@ export async function setupCalendarHandlers(apiKey: string | undefined, env: Nod
   return {
     handleMessage: messageWithDelivery,
     handleInteraction: interactionWithDelivery,
+    responseGenerator: generator,
     connectReminders(notify: ChannelNotifier) { notifyChannel = notify; },
     async closeReminders() {
       synchronization?.stop();

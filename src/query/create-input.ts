@@ -1,4 +1,4 @@
-import { parseDuration } from "../calendar/scheduling-policy";
+import { clockPeriodAliases, normalizeClockPeriod, parseDuration } from "../calendar/scheduling-policy";
 import type { CreateTimeHints } from "../pending/types";
 
 export const createIntents = [
@@ -20,7 +20,7 @@ export type DraftFields = CreateTimeHints & {
 const stringFields = ["title", "startTime", "endTime", "preferredStart", "preferredEnd",
   "durationText", "shiftText", "selectionText", "versionText"] as const;
 const enumFields = {
-  dayPeriod: ["上午", "下午"],
+  dayPeriod: clockPeriodAliases,
   shiftDirection: ["later", "earlier"],
   resolution: ["keep_duration", "keep_end", "keep_start"],
 };
@@ -64,6 +64,24 @@ export function validateDraftFields(value: unknown, message: string): DraftField
       fields.resolution === "keep_end" && !/(?:結束|到原本)/.test(message) ||
       fields.resolution === "keep_start" && !/(?:開始|起點)/.test(message)) {
     throw new Error("Calendar draft directive lacks original text.");
+  }
+  if (!fields.dayPeriod) return fields;
+  return { ...fields, dayPeriod: normalizeClockPeriod(fields.dayPeriod) };
+}
+
+export function preserveDraftClockPeriod(fields: DraftFields, rawDate: string, message: string): DraftFields {
+  const period = rawDate.trim();
+  if (fields.dayPeriod || !clockPeriodAliases.includes(period)) return fields;
+  const field = fields.startTime ? "startTime" : "endTime";
+  const clock = fields[field];
+  if (!clock || (fields.startTime && fields.endTime)) return fields;
+
+  // Keep a misplaced period only when the original message contains the complete clock phrase.
+  for (const { 0: prefix, index } of message.matchAll(new RegExp(`${period}\\s*`, "g"))) {
+    const start = index + prefix.length;
+    if (message.startsWith(clock, start) && !/^[半分\d零〇一二兩三四五六七八九十:：.]/.test(message.slice(start + clock.length))) {
+      return { ...fields, [field]: prefix + clock };
+    }
   }
   return fields;
 }

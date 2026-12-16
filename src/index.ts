@@ -1,8 +1,10 @@
 import { startDiscordBot } from "./discord/client";
 import { startPendingExpiration } from "./pending/expiration";
 import { PendingActionWorkflow } from "./pending/workflow";
+import { PersonaPreferenceService } from "./persona/preference-service";
 import { DatabaseClient, defaultDatabasePath } from "./storage/database-client";
 import { PendingActionRepository } from "./storage/pending-action-repository";
+import { PersonaPreferenceRepository } from "./storage/persona-preference-repository";
 import { ReminderRepository } from "./storage/reminder-repository";
 
 async function main(): Promise<void> {
@@ -31,6 +33,7 @@ async function main(): Promise<void> {
   }
   const pending = new PendingActionRepository(database);
   const pendingWorkflow = new PendingActionWorkflow(pending);
+  const personaPreferences = new PersonaPreferenceService(new PersonaPreferenceRepository(database));
   const configuredKey = process.env.GEMINI_API_KEY?.trim();
   const apiKey = configuredKey === "your_gemini_api_key" ? undefined : configuredKey || undefined;
   let handlers;
@@ -38,6 +41,7 @@ async function main(): Promise<void> {
     const { setupCalendarHandlers } = await import("./query/setup.js");
     handlers = await setupCalendarHandlers(apiKey, process.env, {
       repository: pending, workflow: pendingWorkflow, allowedUserId, reminderRepository: new ReminderRepository(database),
+      personaPreferences,
     });
   } catch {
     database.close();
@@ -51,9 +55,9 @@ async function main(): Promise<void> {
   try {
     const discord = await startDiscordBot(token, allowedUserId, handlers.handleMessage, (notify) => {
       handlers.connectReminders(notify);
-      stopExpiration = startPendingExpiration(pendingWorkflow, notify);
+      stopExpiration = startPendingExpiration(pendingWorkflow, notify, handlers.responseGenerator);
       recovery = handlers.recover().catch(() => console.error("Calendar write recovery failed."));
-    }, handlers.handleInteraction);
+    }, handlers.handleInteraction, personaPreferences);
     let shuttingDown = false;
     const shutdown = async () => {
       if (shuttingDown) return;

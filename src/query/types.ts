@@ -15,7 +15,12 @@ export interface ParserInput {
   currentMessage: string;
   now: string;
   timezone: string;
-  activePendingAction?: { actionType: PendingAction["actionType"]; status: ActiveStatus; switchTo?: PendingAction["actionType"] };
+  activePendingAction?: {
+    actionType: PendingAction["actionType"];
+    status: ActiveStatus;
+    switchTo?: PendingAction["actionType"];
+    clockPeriod?: { field: "startTime" | "endTime"; text: string };
+  };
 }
 
 export interface ConfirmationControls {
@@ -58,8 +63,8 @@ export type ParserOutput =
   | { intent: "needs_clarification" | "unsupported" | "unclear" };
 
 export type CreateResponse =
-  | { type: "draft_missing"; fields: string[] }
-  | { type: "draft_clarification"; question: string }
+  | { type: "draft_missing"; fields: string[]; knownStart?: { time: string; timezone: string } }
+  | { type: "draft_clarification"; reason: string; clockChoices?: { times: readonly [string, string]; timezone: string } }
   | { type: "draft_slots"; slots: TimeRange[]; duration: number; conflict?: TimeRange; version: number; timezone: string }
   | { type: "draft_no_slots"; busy: TimeRange[]; search: TimeRange; duration: number; conflict?: TimeRange; timezone: string }
   | { type: "draft_ready"; title: string; range: TimeRange; actionId: string; version: number; timezone: string }
@@ -85,6 +90,7 @@ export type ResponseContext =
   | { type: "switch_prompt"; from: PendingAction["actionType"]; to: PendingAction["actionType"]; controls: ConfirmationControls }
   | { type: "switch_executing" }
   | { type: "switch_result"; switched: boolean; response: ResponseContext }
+  | { type: "pending_expired" }
   | { type: "query_result"; range: TimeRange; timezone: string; events: CalendarEvent[] }
   | { type: "reminder"; title: string; startTime: string; reminderType: ReminderType; minutesUntilStart: number; timezone: string }
   | { type: "clarification"; reason: "date" | "intent" }

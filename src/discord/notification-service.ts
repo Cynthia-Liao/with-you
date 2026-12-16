@@ -1,4 +1,4 @@
-import { ChannelType, type Client, type TextChannel } from "discord.js";
+import { ActionRowBuilder, ChannelType, type ButtonBuilder, type Client, type TextChannel } from "discord.js";
 import type { ConfirmationControls } from "../query/types";
 import { confirmationButtons } from "./confirmation-buttons";
 
@@ -33,13 +33,15 @@ export function createChannelNotifier(client: Pick<Client, "channels">): Channel
   };
 }
 
-export async function sendToChannel(channel: TextChannel, content: string, controls?: ConfirmationControls): Promise<void> {
+type NotificationControls = ConfirmationControls | ActionRowBuilder<ButtonBuilder>;
+
+export async function sendToChannel(channel: TextChannel, content: string, controls?: NotificationControls): Promise<void> {
   for (const part of buildNotification(content, controls)) {
     await channel.send(part);
   }
 }
 
-export function* buildNotification(content: string, controls?: ConfirmationControls) {
+export function* buildNotification(content: string, controls?: NotificationControls) {
   const maxLength = 2_000;
   while (content.length > maxLength) {
     const newline = content.lastIndexOf("\n", maxLength - 1);
@@ -51,5 +53,6 @@ export function* buildNotification(content: string, controls?: ConfirmationContr
     yield { content: content.slice(0, end), allowedMentions: { parse: [] } };
     content = content.slice(end);
   }
-  yield { content, allowedMentions: { parse: [] }, ...(controls && { components: [confirmationButtons(controls)] }) };
+  const row = controls instanceof ActionRowBuilder ? controls : controls && confirmationButtons(controls);
+  yield { content, allowedMentions: { parse: [] }, ...(row && { components: [row] }) };
 }

@@ -1,13 +1,15 @@
 import { ChannelType, Client, Events, GatewayIntentBits } from "discord.js";
+import type { PersonaPreferenceService } from "../persona/preference-service";
 import type { HandleInteraction, HandleMessage } from "../query/message-handler";
 import { readConfirmationButton } from "./confirmation-buttons";
 import { buildNotification, createChannelNotifier, sendToChannel, type ChannelNotifier } from "./notification-service";
+import { handlePersonaCommand, readPersonaButton, updatePersona } from "./persona-selection";
 
 type RunRequest = (request: () => Promise<void>) => Promise<void>;
 const runImmediately: RunRequest = (request) => request();
 
 export function registerMessageListener(client: Client, allowedUserId: string, handleMessage?: HandleMessage,
-  run = runImmediately): void {
+  run = runImmediately, preferences?: PersonaPreferenceService): void {
   client.on(Events.MessageCreate, async (message) => {
     if (message.author.bot || message.author.id !== allowedUserId) {
       return;
@@ -20,7 +22,10 @@ export function registerMessageListener(client: Client, allowedUserId: string, h
 
     return run(async () => {
       try {
-        if (message.content === "!smoke") {
+        const personaReply = preferences && handlePersonaCommand(preferences, message.author.id, message.content);
+        if (personaReply) {
+          await sendToChannel(channel, personaReply.content, personaReply.buttons);
+        } else if (message.content === "!smoke") {
           await sendToChannel(channel, "Discord smoke test OK");
         } else if (handleMessage) {
           await handleMessage({
@@ -38,13 +43,29 @@ export function registerMessageListener(client: Client, allowedUserId: string, h
   });
 }
 
-export function registerInteractionListener(client: Client, allowedUserId: string, handleInteraction: HandleInteraction,
-  run = runImmediately): void {
+export function registerInteractionListener(client: Client, allowedUserId: string, handleInteraction?: HandleInteraction,
+  run = runImmediately, preferences?: PersonaPreferenceService): void {
   client.on(Events.InteractionCreate, async (interaction) => {
     if (!interaction.isButton() || interaction.user.bot || interaction.user.id !== allowedUserId ||
         interaction.channel?.type !== ChannelType.GuildText) return;
+    const personaId = preferences && readPersonaButton(interaction.customId, interaction.user.id);
+    if (preferences && personaId !== undefined) {
+      return run(async () => {
+        try {
+          await interaction.deferReply();
+          const content = updatePersona(preferences, interaction.user.id, personaId);
+          const [reply] = buildNotification(content);
+          await interaction.editReply(reply);
+        } catch {
+          console.error("Discord persona selection interaction failed.");
+          if (interaction.deferred) {
+            await interaction.editReply("這次無法回覆人格設定結果，請輸入 !persona 查看。").catch(() => {});
+          }
+        }
+      });
+    }
     const button = readConfirmationButton(interaction.customId);
-    if (!button) return;
+    if (!button || !handleInteraction) return;
 
     return run(async () => {
       try {
@@ -71,6 +92,7 @@ export async function startDiscordBot(
   handleMessage?: HandleMessage,
   onReady?: (notify: ChannelNotifier) => void,
   handleInteraction?: HandleInteraction,
+  preferences?: PersonaPreferenceService,
 ): Promise<{ stopAccepting: () => Promise<void>; disconnect: () => Promise<void> }> {
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
@@ -91,8 +113,8 @@ export async function startDiscordBot(
     }
   };
 
-  registerMessageListener(client, allowedUserId, handleMessage, run);
-  if (handleInteraction) registerInteractionListener(client, allowedUserId, handleInteraction, run);
+  registerMessageListener(client, allowedUserId, handleMessage, run, preferences);
+  if (handleInteraction || preferences) registerInteractionListener(client, allowedUserId, handleInteraction, run, preferences);
   client.once(Events.ClientReady, () => {
     if (!accepting) return;
     console.log("Discord bot is ready.");
