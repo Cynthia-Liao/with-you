@@ -19,23 +19,18 @@ export async function processPendingExpiration(
 export function startPendingExpiration(
   workflow: Pick<PendingActionWorkflow, "expireDue">,
   notify: NotifyChannel,
-): () => void {
-  let processing = false;
-  async function sweep(): Promise<void> {
-    if (processing) {
-      return;
-    }
-    processing = true;
-    try {
-      await processPendingExpiration(workflow, notify);
-    } catch {
-      console.error("Pending Action expiration sweep failed.");
-    } finally {
-      processing = false;
-    }
+): () => Promise<void> {
+  let running: Promise<void> | undefined;
+  function sweep(): void {
+    running ??= processPendingExpiration(workflow, notify)
+      .catch(() => console.error("Pending Action expiration sweep failed."))
+      .finally(() => { running = undefined; });
   }
-  const timer = setInterval(() => void sweep(), 1_000);
+  const timer = setInterval(sweep, 1_000);
   timer.unref();
-  void sweep();
-  return () => clearInterval(timer);
+  sweep();
+  return async () => {
+    clearInterval(timer);
+    await running;
+  };
 }

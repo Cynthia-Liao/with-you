@@ -70,8 +70,8 @@ export class LlmParser {
         throw new Error("Unexpected Calendar draft fields.");
       }
     }
-    if (intent === "query_events" && dateText.trim()) {
-      const range = resolveDateRange(input, dateText.trim());
+    if (intent === "query_events") {
+      const range = dateText.trim() && resolveDateRange(input, dateText.trim());
       return range ? { intent, range } : { intent: "needs_clarification" };
     }
     if (dateText === "" && (intent === "needs_clarification" || intent === "unsupported" || intent === "unclear")) {

@@ -15,7 +15,7 @@ export function resolveDateRange(input: ParserInput, phrase: string): TimeRange 
   const after = input.currentMessage.slice(index + phrase.length);
   // Reject a date extracted from the middle of a larger range or a partial-day request.
   if (/(?:\d|到|至|[~～—]|或|凌晨|早上|上午|中午|下午|傍晚|晚上)\s*$/.test(before) ||
-      /^\s*(?:\d|年|月|日|號|到|至|[~～—]|或|凌晨|早上|上午|中午|下午|傍晚|晚上|早|晚|整天|以前|以後|之後|之前|起|為止)/.test(after)) {
+      /^\s*(?:\d|[一二兩三四五六七八九十零〇]+(?:[點点時时])|年|月|日|號|到|至|[~～—]|或|凌晨|早上|上午|中午|下午|傍晚|晚上|早|晚|整天|以前|以後|之後|之前|起|為止)/.test(after)) {
     return undefined;
   }
   const parts = phrase.trim().split(/\s*(?:到|至|[~～—])\s*/);

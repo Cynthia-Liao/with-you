@@ -5,15 +5,17 @@ import type { DeleteEventWorkflow } from "./delete-workflow";
 import { readVersion, type CreateEventWorkflow, type DraftTurn } from "./create-workflow";
 import type { ConfirmationWorkflow } from "./confirmation-workflow";
 import { explicitConfirmation } from "./create-input";
+import type { ActionReference } from "../pending/types";
 import type { ButtonCommand, CreateCommand, ParserOutput, ResponseContext } from "./types";
 
 export class WorkflowManager {
   constructor(
     private readonly calendar: Pick<CalendarService, "listEvents">,
-    private readonly createWorkflow?: Pick<CreateEventWorkflow, "handle">,
+    private readonly createWorkflow?: Pick<CreateEventWorkflow, "handle" | "present">,
     private readonly confirmation?: Pick<ConfirmationWorkflow, "handle">,
-    private readonly deletes?: Pick<DeleteEventWorkflow, "handle">,
+    private readonly deletes?: Pick<DeleteEventWorkflow, "handle" | "present">,
     private readonly switching?: Pick<ActionSwitchWorkflow, "handle" | "propose">,
+    private readonly wasPresented?: (action: ActionReference, receivedAt: string) => boolean,
   ) {}
 
   async handleParsed(parsed: ParserOutput, timezone: string, turn?: DraftTurn): Promise<ResponseContext> {
@@ -34,9 +36,14 @@ export class WorkflowManager {
       if (parsed.intent === "confirm_draft" && this.confirmation) {
         const explicit = explicitConfirmation(message.text, active?.actionType);
         if (!active || !explicit || (explicit.version !== undefined && explicit.version !== active.version) ||
-            (active.actionType === "delete" && Date.parse(message.receivedAt) < Date.parse(active.updatedAt)) ||
+            Date.parse(message.receivedAt) < Date.parse(active.updatedAt) ||
             parsed.dateText || Object.keys(parsed.fields).some((field) => field !== "versionText")) {
           return { type: "confirmation_notice", reason: "invalid" };
+        }
+        if (active.status === "AWAITING_CONFIRMATION" && this.wasPresented?.(active, message.receivedAt) === false) {
+          // A failed send or restart may leave a valid draft whose latest summary was never seen.
+          return (active.actionType === "create" ? this.createWorkflow?.present(active, timezone)
+            : this.deletes?.present(active, timezone)) ?? { type: "confirmation_notice", reason: "invalid" };
         }
         return this.handleButton({ actionId: active.id, version: active.version,
           userId: message.userId, channelId: message.channelId, kind: active.actionType, operation: "confirm" }, timezone);
@@ -47,6 +54,10 @@ export class WorkflowManager {
         }
         return this.handleButton({ actionId: active.id, version: active.version,
           userId: message.userId, channelId: message.channelId, kind: active.actionType, operation: "cancel" }, timezone);
+      }
+      if (active && (parsed.intent === "select_slot" || parsed.intent === "select_event") &&
+          Date.parse(message.receivedAt) < Date.parse(active.updatedAt)) {
+        return { type: "draft_notice", reason: "stale" };
       }
       if (deleteRequest) return this.deletes?.handle(parsed, timezone, turn) ?? { type: "unsupported" };
       return this.createWorkflow?.handle(parsed as CreateCommand, timezone, turn) ?? { type: "unsupported" };
@@ -80,7 +91,11 @@ export class WorkflowManager {
     const choice = switchAction
       ? /^(?:(?:請|好[,、\s]*)?切換(?:至新操作|到新操作)?|取消原(?:本)?操作(?:並|再|然後)切換)[。!]*$/
       : /^(?:繼續原(?:本)?(?:的)?操作|保留原(?:本)?(?:的)?操作|取消切換|不要切換)[。!]*$/;
-    if (!choice.test(text)) return Promise.resolve({ type: "confirmation_notice", reason: "invalid" });
+    if (!choice.test(text) || Date.parse(turn.message.receivedAt) < Date.parse(active.updatedAt)) {
+      return Promise.resolve({ type: "confirmation_notice", reason: "invalid" });
+    }
+    if (active.pendingSwitch && this.wasPresented?.(active, turn.message.receivedAt) === false &&
+        active.channelId === turn.message.channelId) return Promise.resolve(switchPrompt(active));
     return this.handleButton({ actionId: active.id, version: active.version, kind: "switch",
       userId: turn.message.userId, channelId: turn.message.channelId, operation: switchAction ? "switch" : "keep" }, timezone);
   }

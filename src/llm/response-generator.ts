@@ -1,5 +1,5 @@
 import { Temporal } from "@js-temporal/polyfill";
-import type { DeleteEventSummary, TimeRange } from "../calendar/types";
+import type { CalendarEvent, TimeRange } from "../calendar/types";
 import type { CreateResponse, DeleteResponse, ResponseContext } from "../query/types";
 import type { ReminderSyncResult } from "../reminder/types";
 import type { LlmClient, LlmRequestOptions } from "./client";
@@ -63,12 +63,10 @@ export class ResponseGenerator {
       hasEvents ? eventOpenings : emptyOpenings);
 
     const { range, timezone } = context;
-    const first = Temporal.Instant.from(range.start).toZonedDateTimeISO(timezone).toPlainDate().toString();
-    const last = Temporal.Instant.from(range.end).subtract({ milliseconds: 1 })
-      .toZonedDateTimeISO(timezone).toPlainDate().toString();
+    const first = readableDate(Temporal.Instant.from(range.start).toZonedDateTimeISO(timezone));
+    const last = readableDate(Temporal.Instant.from(range.end).subtract({ milliseconds: 1 }).toZonedDateTimeISO(timezone));
     const dates = first === last ? first : `${first} 至 ${last}`;
-    const lines = context.events.map((event) =>
-      `- ${formatTime(event.startTime, timezone)} ～ ${formatTime(event.endTime, timezone)} ｜ ${literalTitle(event.title)}`);
+    const lines = context.events.map((event) => `- ${eventDetails(event, timezone)}`);
     return [opening, `${dates}（${timezone}）`, ...lines].join("\n");
   }
 
@@ -111,7 +109,7 @@ export class ResponseGenerator {
 }
 
 const draftNotices: Record<Extract<CreateResponse, { type: "draft_notice" }>["reason"], string> = {
-  invalid_selection: "請在最新的候選空檔內指定能容納完整時長的開始時間，或提供候選序號及其版本。",
+  invalid_selection: "請選最新清單上的編號，或指定能容納完整行程的開始時間。",
   cancelled: "這次的行程草稿已取消。",
   blocked: "目前已有一筆進行中的操作。請先處理或取消，再提出新的要求。",
   other_channel: "目前的操作在另一個頻道開始。請回到來源頻道處理或取消。",
@@ -134,7 +132,7 @@ const deleteNotices: Record<Extract<DeleteResponse, { type: "delete_notice" }>["
   invalid_selection: "請從最新的候選清單指定一個編號，或提供足以辨識一筆行程的名稱或時間。",
   ineligible: "這筆行程目前不符合可刪除的條件。請提供其他日期或關鍵字。",
   absent: "這筆候選行程已不存在。請提供其他日期或關鍵字。",
-  refresh_unavailable: "Google Calendar 已拒絕依原版本刪除。目前無法取得最新內容，Bot 會在重新啟動時再查證。",
+  refresh_unavailable: "行程可能有變動，這次沒有刪除。目前無法讀取最新內容，Bot 重新啟動時會再查證。",
   failed: "Google Calendar 拒絕刪除，這次未刪除行程。",
   authorization: "Google Calendar 拒絕刪除。請檢查日曆寫入權限與 OAuth 授權。",
   unknown: "這筆行程的刪除結果仍待查證。Bot 會保留原目標，重新啟動時再查證。",
@@ -148,12 +146,12 @@ function renderDelete(response: DeleteResponse): string {
     case "delete_empty":
       return `已搜尋 ${readableRange(response.range, response.timezone)}（截至時間不含），沒有符合條件的定時行程。可以提供其他日期或關鍵字嗎？`;
     case "delete_candidates":
-      return [`找到多筆可刪除的行程（版本 ${response.version}）`,
+      return ["找到多筆符合條件的行程。",
         ...response.events.map((event, index) => `${index + 1}. ${eventDetails(event, response.timezone)}`),
         "請回覆要選擇的編號，例如「第二個」，或提供足以辨識該行程的名稱與時間。"].join("\n");
     case "delete_ready":
-      return [response.changed ? "行程版本已變更，請重新確認目前的行程內容。" : "請確認是否刪除以下行程。",
-        eventDetails(response.event, response.timezone), `可回覆「確認刪除，版本 ${response.controls.version}」。`].join("\n");
+      return [response.changed ? "行程有變動，請確認是否刪除以下行程。" : "請確認是否刪除以下行程。",
+        eventDetails(response.event, response.timezone), "可以按「確認刪除」，或直接回覆「確認刪除」。"].join("\n");
     case "delete_result": {
       const opening = response.outcome === "deleted" ? "已刪除行程。" : response.outcome === "already_absent"
         ? "查到這筆行程已不存在。" : "查證後確認這筆行程已不存在，無法判定是哪次操作刪除。";
@@ -163,7 +161,7 @@ function renderDelete(response: DeleteResponse): string {
   }
 }
 
-function eventDetails(event: DeleteEventSummary, timezone: string): string {
+function eventDetails(event: Pick<CalendarEvent, "title" | "startTime" | "endTime">, timezone: string): string {
   return `「${literalTitle(event.title)}」｜${readableRange({ start: event.startTime, end: event.endTime }, timezone)}`;
 }
 
@@ -176,17 +174,18 @@ function renderDraft(response: CreateResponse): string {
     case "draft_notice":
       return draftNotices[response.reason];
     case "draft_ready":
-      return `行程草稿（版本 ${response.version}，待確認）\n名稱：${literalTitle(response.title)}\n時間：${readableRange(response.range, response.timezone)}`;
+      return [`確認要新增「${literalTitle(response.title)}」嗎？`, readableRange(response.range, response.timezone),
+        "可以按「確認新增」，或直接回覆「確認新增」。"].join("\n");
     case "draft_slots": {
-      const prefix = response.conflict ? `指定時段已有衝突（${formatRange(response.conflict, response.timezone)}）。` : "";
-      const slots = response.slots.map((slot, index) => `${index + 1}. ${formatRange(slot, response.timezone)}`);
-      return [`${prefix}可容納 ${response.duration} 分鐘的空檔（版本 ${response.version}）`, ...slots,
-        `可以指定空檔內的開始時間，或回覆「第 1 個，版本 ${response.version}」從該空檔起點開始。`].join("\n");
+      const prefix = response.conflict ? `指定時段已有衝突（${readableRange(response.conflict, response.timezone)}）。` : "";
+      const slots = response.slots.map((slot, index) => `${index + 1}. ${readableRange(slot, response.timezone)}`);
+      return [`${prefix}可容納 ${readableDuration(response.duration)}的空檔`, ...slots,
+        "可以指定空檔內的開始時間，或回覆「第一個」從該空檔起點開始。"].join("\n");
     }
     case "draft_no_slots": {
-      const prefix = response.conflict ? `指定時段已有衝突（${formatRange(response.conflict, response.timezone)}）。\n` : "";
-      const busy = response.busy.map((range) => `- ${formatRange(range, response.timezone)}`);
-      return [`${prefix}${formatRange(response.search, response.timezone)} 內沒有可容納 ${response.duration} 分鐘的連續空檔。`,
+      const prefix = response.conflict ? `指定時段已有衝突（${readableRange(response.conflict, response.timezone)}）。\n` : "";
+      const busy = response.busy.map((range) => `- ${readableRange(range, response.timezone)}`);
+      return [`${prefix}${readableRange(response.search, response.timezone)} 內沒有可容納 ${readableDuration(response.duration)}的連續空檔。`,
         ...(busy.length ? ["該範圍的忙碌時段", ...busy] : []), "請調整日期、範圍或時長。"].join("\n");
     }
   }
@@ -221,13 +220,10 @@ function reminderSummary(result?: ReminderSyncResult): string {
   return lines.length ? "\n" + lines.join("\n") : "";
 }
 
-function formatRange(range: TimeRange, timezone: string): string {
-  return `${formatTime(range.start, timezone)} ～ ${formatTime(range.end, timezone)}`;
-}
-
-function formatTime(time: string, timezone: string): string {
-  return Temporal.Instant.from(time).toZonedDateTimeISO(timezone)
-    .toString({ timeZoneName: "never" }).replace("T", " ");
+function readableDuration(minutes: number): string {
+  const hours = Math.floor(minutes / 60);
+  const remainder = Number((minutes % 60).toFixed(5));
+  return [hours ? `${hours} 小時` : "", remainder ? `${remainder} 分鐘` : ""].filter(Boolean).join(" ");
 }
 
 function literalTitle(title: string): string {

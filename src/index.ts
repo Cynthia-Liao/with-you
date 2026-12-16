@@ -46,10 +46,10 @@ async function main(): Promise<void> {
     return;
   }
 
-  let stopExpiration: (() => void) | undefined;
+  let stopExpiration: (() => Promise<void>) | undefined;
   let recovery: Promise<void> | undefined;
   try {
-    const disconnect = await startDiscordBot(token, allowedUserId, handlers.handleMessage, (notify) => {
+    const discord = await startDiscordBot(token, allowedUserId, handlers.handleMessage, (notify) => {
       handlers.connectReminders(notify);
       stopExpiration = startPendingExpiration(pendingWorkflow, notify);
       recovery = handlers.recover().catch(() => console.error("Calendar write recovery failed."));
@@ -58,18 +58,22 @@ async function main(): Promise<void> {
     const shutdown = async () => {
       if (shuttingDown) return;
       shuttingDown = true;
-      stopExpiration?.();
-      await Promise.all([handlers.closeReminders(), recovery]);
-      await disconnect().catch(() => console.error("Discord disconnect failed."));
-      database.close();
-      process.removeListener("SIGINT", shutdown);
-      process.removeListener("SIGTERM", shutdown);
+      try {
+        await Promise.allSettled([discord.stopAccepting(), stopExpiration?.(), recovery]);
+        await handlers.closeReminders();
+      } catch {
+        console.error("Reminder shutdown failed.");
+      } finally {
+        await discord.disconnect().catch(() => console.error("Discord disconnect failed."));
+        database.close();
+        process.removeListener("SIGINT", shutdown);
+        process.removeListener("SIGTERM", shutdown);
+      }
     };
     process.once("SIGINT", shutdown);
     process.once("SIGTERM", shutdown);
   } catch {
-    stopExpiration?.();
-    await Promise.all([handlers.closeReminders(), recovery]);
+    await Promise.allSettled([handlers.closeReminders(), stopExpiration?.(), recovery]);
     database.close();
     console.error("Discord login failed. Check the bot token, Message Content Intent, and connection.");
     process.exitCode = 1;
